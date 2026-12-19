@@ -340,7 +340,15 @@ mod tests {
             get_str(&bundle.preset, "independent_support_layer_height"),
             "1"
         );
-        assert_eq!(get_str(&bundle.preset, "support_line_width"), "0.30");
+        assert_eq!(get_str(&bundle.preset, "support_line_width"), "0.36");
+        assert_eq!(get_str(&bundle.preset, "tree_support_wall_count"), "0");
+        assert_eq!(
+            get_str(&bundle.preset, "tree_support_branch_diameter_double_wall"),
+            "2.8"
+        );
+        assert_eq!(get_str(&bundle.preset, "travel_acceleration"), "2800");
+        assert_eq!(get_str(&bundle.preset, "support_interface_pattern"), "rectilinear");
+        assert_eq!(get_str(&bundle.preset, "support_interface_top_layers"), "3");
         assert_eq!(get_str(&bundle.preset, "support_base_pattern"), "hollow");
         assert_eq!(get_str(&bundle.preset, "speed_limit_to_height_enable"), "1");
         assert_eq!(get_str(&bundle.preset, "wipe_before_external_loop"), "0");

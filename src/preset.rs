@@ -429,13 +429,13 @@ pub fn sanitize_preset_name_from_path(path: &Path) -> String {
 
 fn lookup_support_z_gap(lh_float: f64, mat_class: &str) -> String {
     const PLA_TABLE: [(f64, f64); 7] = [
-        (0.08, 0.14),
-        (0.10, 0.16),
-        (0.12, 0.18),
-        (0.16, 0.22),
-        (0.20, 0.26),
-        (0.24, 0.30),
-        (0.28, 0.34),
+        (0.08, 0.12),
+        (0.10, 0.14),
+        (0.12, 0.16),
+        (0.16, 0.20),
+        (0.20, 0.24),
+        (0.24, 0.28),
+        (0.28, 0.32),
     ];
     let mut best_gap = PLA_TABLE[0].1;
     let mut best_d = (lh_float - PLA_TABLE[0].0).abs();
@@ -1190,11 +1190,11 @@ pub fn generate_process_preset(
             | Archetype::KeychainFlat
     );
     let (ov1, ov2, ov3, ov4, ov_tot, bridge_spd, int_bridge_spd) = match mat_class {
-        "PLA-Silk" => ("45", "28", "10", "10", "10", "20", "45"),
-        "PETG" => ("45", "28", "10", "10", "10", "20", "40"),
-        "TPU" => ("30", "20", "10", "10", "10", "18", "30"),
-        _ if is_aesthetic_or_fine || lh_float <= 0.12 => ("45", "28", "10", "10", "10", "22", "50"),
-        _ => ("50", "30", "10", "10", "10", "25", "55"),
+        "PLA-Silk" => ("38", "22", "10", "10", "10", "18", "45"),
+        "PETG" => ("38", "22", "10", "10", "10", "18", "40"),
+        "TPU" => ("28", "18", "10", "10", "10", "16", "30"),
+        _ if is_aesthetic_or_fine || lh_float <= 0.12 => ("35", "20", "10", "10", "10", "18", "45"),
+        _ => ("45", "25", "10", "10", "10", "22", "50"),
     };
 
     let mut raw: BTreeMap<String, String> = BTreeMap::new();
@@ -1330,6 +1330,17 @@ pub fn generate_process_preset(
 
     if archetype == Archetype::MechanismClicker {
         put("xy_hole_compensation", "0.04");
+    }
+
+    // Wider outer wall line width on fine 0.08-0.12mm sculptural prints (+10% overhang step-over overlap -> sharper undersides!)
+    if lh_float <= 0.12
+        && nozzle_f >= 0.35
+        && matches!(
+            archetype,
+            Archetype::FigurineTrophy | Archetype::Charm3d | Archetype::FineDetail
+        )
+    {
+        put("outer_wall_line_width", "0.45");
     }
 
     // Shell thickness sanity
@@ -1503,6 +1514,33 @@ pub fn generate_process_preset(
         ),
     };
 
+    // Tall bedslinger Y-axis anti-whip throttling (>= 120mm / >= 160mm prevents tall tree supports from snapping!)
+    let mut inner_acc_val = inner_acc.parse::<u32>().unwrap_or(3000);
+    let mut def_acc_val = def_acc.parse::<u32>().unwrap_or(3500);
+    if part_height_mm >= 160.0 {
+        inner_acc_val = inner_acc_val.min(1800);
+        def_acc_val = def_acc_val.min(2000);
+        put("travel_speed", "200");
+        put("travel_acceleration", "2200");
+        put("travel_jerk", "5");
+        put("sparse_infill_acceleration", "2000");
+        warnings.push(format!(
+            "Tall bedslinger anti-snap mode ({part_height_mm:.1} mm >= 160 mm): throttled travel (200 mm/s, 2200 mm/s^2, jerk 5) and reinforced lower tree trunks to prevent Y-axis whip breakage."
+        ));
+    } else if part_height_mm >= 120.0 {
+        inner_acc_val = inner_acc_val.min(2200);
+        def_acc_val = def_acc_val.min(2500);
+        put("travel_speed", "240");
+        put("travel_acceleration", "2800");
+        put("travel_jerk", "6");
+        put("sparse_infill_acceleration", "2400");
+        warnings.push(format!(
+            "Tall bedslinger stabilization ({part_height_mm:.1} mm >= 120 mm): capped travel accel (2800 mm/s^2) and enabled auto double-wall lower tree trunks."
+        ));
+    }
+    let inner_acc_str = inner_acc_val.to_string();
+    let def_acc_str = def_acc_val.to_string();
+
     put("initial_layer_speed", init_spd);
     put("initial_layer_infill_speed", init_inf_spd);
     put("outer_wall_speed", outer_spd);
@@ -1510,9 +1548,9 @@ pub fn generate_process_preset(
     put("sparse_infill_speed", infill_spd);
     put("top_surface_speed", top_spd);
     put("outer_wall_acceleration", outer_acc);
-    put("inner_wall_acceleration", inner_acc);
+    put("inner_wall_acceleration", &inner_acc_str);
     put("top_surface_acceleration", top_acc);
-    put("default_acceleration", def_acc);
+    put("default_acceleration", &def_acc_str);
     put("outer_wall_jerk", outer_jerk);
     put("top_surface_jerk", top_jerk);
 
@@ -1553,21 +1591,52 @@ pub fn generate_process_preset(
         let is_multi_mat_interface = sup_iface != SupportInterfaceMaterial::Same;
         let is_flat_ceiling = matches!(sup_style, "snug" | "tree_hybrid");
         let on_plate_only = if support_on_build_plate_only { "1" } else { "0" };
-        let crit_only = if support_critical_regions_only { "1" } else { "0" };
-        let sup_line_w = format!("{:.2}", round_dec(nozzle_f * 0.75, 2).max(0.18));
+
+        let steep_underside_mm2 = analysis
+            .map(|a| a.overhangs.true_overhang_55_65_mm2 + a.overhangs.true_overhang_65_plus_mm2)
+            .unwrap_or(0.0);
+        let broad_sculpt_undersides = matches!(
+            archetype,
+            Archetype::FigurineTrophy | Archetype::Charm3d | Archetype::FineDetail
+        ) && steep_underside_mm2 >= 500.0;
+        let crit_only = if broad_sculpt_undersides {
+            "0"
+        } else if support_critical_regions_only {
+            "1"
+        } else {
+            "0"
+        };
+        let sup_threshold_angle = if broad_sculpt_undersides { "34" } else { "30" };
+
+        let (sup_line_w, sup_spd) = if part_height_mm >= 160.0 {
+            (
+                format!("{:.2}", round_dec(nozzle_f * 0.95, 2).max(0.20)),
+                "65",
+            )
+        } else if part_height_mm >= 120.0 {
+            (
+                format!("{:.2}", round_dec(nozzle_f * 0.90, 2).max(0.20)),
+                "80",
+            )
+        } else {
+            (
+                format!("{:.2}", round_dec(nozzle_f * 0.75, 2).max(0.18)),
+                if part_height_mm >= 80.0
+                    || matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU")
+                {
+                    "95"
+                } else {
+                    "105"
+                },
+            )
+        };
+
         let xy_dist = if matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU") {
             "0.45"
         } else {
             "0.40"
         };
-        let b_flow = if mat_class == "PETG" { "0.92" } else { "0.95" };
-        let sup_spd = if part_height_mm >= 80.0
-            || matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU")
-        {
-            "95"
-        } else {
-            "105"
-        };
+        let b_flow = "0.92";
 
         let (top_z, bot_z, iface_layers_top, iface_layers_bot, iface_spacing, bot_iface_spacing, iface_spd, iface_pattern) =
             if is_multi_mat_interface {
@@ -1588,38 +1657,48 @@ pub fn generate_process_preset(
                     "0",
                     "0",
                     "25",
-                    if is_flat_ceiling {
-                        "rectilinear"
-                    } else {
-                        "concentric"
-                    },
+                    "rectilinear",
                 )
             } else {
                 let tz = lookup_support_z_gap(lh_float, mat_class);
                 let bz = if on_plate_only == "1" {
                     tz.clone()
                 } else {
-                    format!("{:.2}", tz.parse::<f64>().unwrap_or(0.22) + 0.02)
+                    format!("{:.2}", tz.parse::<f64>().unwrap_or(0.20) + 0.02)
                 };
                 let (sp, bsp, spd) =
                     if matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU") {
-                        ("0.45", "0.50", "45")
+                        (
+                            if lh_float <= 0.12 { "0.32" } else { "0.36" },
+                            "0.45",
+                            "35",
+                        )
                     } else {
-                        (if is_flat_ceiling { "0.35" } else { "0.38" }, "0.45", "50")
+                        (
+                            if lh_float <= 0.12 {
+                                "0.22"
+                            } else if is_flat_ceiling {
+                                "0.24"
+                            } else {
+                                "0.26"
+                            },
+                            "0.38",
+                            if lh_float <= 0.12 || is_aesthetic_or_fine {
+                                "35"
+                            } else {
+                                "40"
+                            },
+                        )
                     };
                 (
                     tz,
                     bz,
-                    if is_flat_ceiling { "3" } else { "2" },
+                    "3",
                     if on_plate_only == "1" { "0" } else { "2" },
                     sp,
                     bsp,
                     spd,
-                    if is_flat_ceiling {
-                        "rectilinear"
-                    } else {
-                        "concentric"
-                    },
+                    "rectilinear",
                 )
             };
 
@@ -1629,7 +1708,7 @@ pub fn generate_process_preset(
         put("support_on_build_plate_only", on_plate_only);
         put("independent_support_layer_height", "1");
         put("tree_support_adaptive_layer_height", "0");
-        put("support_threshold_angle", "30");
+        put("support_threshold_angle", sup_threshold_angle);
         put("support_critical_regions_only", crit_only);
         put("minimum_support_area", "2");
         put("support_remove_small_overhang", "1");
@@ -1651,25 +1730,29 @@ pub fn generate_process_preset(
         put("bridge_flow", b_flow);
 
         if sup_type == "tree(auto)" {
-            let tall_tree = part_height_mm >= 80.0;
-            put("tree_support_wall_count", "1");
+            let (tree_walls, double_wall_dia, branch_dia, branch_dia_org, branch_dia_ang, tree_brim) =
+                if part_height_mm >= 160.0 {
+                    ("0", "2.2", "4.2", "3.8", "7", "8")
+                } else if part_height_mm >= 120.0 {
+                    ("0", "2.8", "3.5", "3.2", "6", "7")
+                } else if part_height_mm >= 80.0 {
+                    ("1", "3.5", "3.0", "2.5", "5", "6")
+                } else {
+                    ("1", "4.0", "2.0", "2.0", "5", "5")
+                };
+            put("tree_support_wall_count", tree_walls);
+            put("tree_support_branch_diameter_double_wall", double_wall_dia);
             put("tree_support_tip_diameter", "0.8");
             put("tree_support_top_rate", "25%");
-            put(
-                "tree_support_branch_diameter",
-                if tall_tree { "3.0" } else { "2.0" },
-            );
+            put("tree_support_branch_diameter", branch_dia);
             put("tree_support_branch_angle", "45");
             put("tree_support_branch_distance", "4.0");
-            put(
-                "tree_support_branch_diameter_organic",
-                if tall_tree { "2.5" } else { "2.0" },
-            );
+            put("tree_support_branch_diameter_organic", branch_dia_org);
             put("tree_support_branch_angle_organic", "40");
             put("tree_support_branch_distance_organic", "3.0");
-            put("tree_support_branch_diameter_angle", "5");
+            put("tree_support_branch_diameter_angle", branch_dia_ang);
             put("tree_support_auto_brim", "1");
-            put("tree_support_brim_width", "5");
+            put("tree_support_brim_width", tree_brim);
         }
     }
 

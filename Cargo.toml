@@ -1,6 +1,6 @@
 [package]
 name = "sparkx-preset-drop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Drop any .3mf file to generate a Creality Print 7.3 validated process & easy-peel filament preset for Creality SPARKX i7."
 

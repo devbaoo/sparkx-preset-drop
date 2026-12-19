@@ -475,9 +475,9 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
                         .to_string(),
                 );
             }
-            if top_z_f > 0.0 && sp_f < 0.25 {
+            if top_z_f > 0.0 && sp_f < 0.18 {
                 errors.push(format!(
-                    "Single-material support welding trap: support_top_z_distance={top_z_f}mm with dense support_interface_spacing={sp_f}mm (<0.25mm) welds supports to the part! Use 0.32-0.45mm spacing (0mm is ONLY for dissimilar PLA<->PETG interfaces)."
+                    "Single-material support welding trap: support_top_z_distance={top_z_f}mm with dense support_interface_spacing={sp_f}mm (<0.18mm) welds supports to the part! Use 0.22-0.36mm spacing with 100% interface fan (0mm is ONLY for dissimilar PLA<->PETG interfaces)."
                 ));
             }
         }

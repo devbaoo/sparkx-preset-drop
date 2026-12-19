@@ -1475,12 +1475,20 @@ impl SparkxPresetApp {
         };
         let sup_core = if sup_on {
             let base = preset_str(p, "support_base_pattern");
+            let tw = preset_str(p, "tree_support_wall_count");
+            let wall_tag = if tw == "0" {
+                "Auto-2W"
+            } else if tw == "—" {
+                "Snug"
+            } else {
+                "1W"
+            };
             let scope = if eff.support_on_build_plate_only {
                 "Bàn in"
             } else {
                 "Everywhere"
             };
-            format!("{base} 1W · {scope}")
+            format!("{base} {wall_tag} · {scope}")
         } else {
             "Không cần đỡ".to_string()
         };
