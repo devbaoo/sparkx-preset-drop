@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Invora Print Studio — Creality SPARKX i7 Preset, 3D Joint Splitter & Costing</title>
+    <meta
+      name="description"
+      content="Công cụ desktop chuẩn bị in 3D cho Creality SPARKX i7: phân tích .3mf tạo preset Creality Print 7.3, tách khớp 3D kín khối cho mô hình nhiều chi tiết, tính chi phí nhựa VN và tiền điện EVN."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#" class="brand">
+          <svg viewBox="0 0 32 32" fill="none" class="brand-mark" aria-hidden="true">
+            <rect width="32" height="32" rx="8" fill="#171614" />
+            <path d="M16 6.5L25 11.7L16 16.9L7 11.7L16 6.5Z" fill="#D97706" />
+            <path d="M8 17.8L16 22.4L24 17.8" stroke="#F5F4F0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M8 22.3L16 26.8L24 22.3" stroke="#F5F4F0" stroke-opacity="0.65" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Invora Print Studio</span>
+        </a>
+
+        <nav class="header-nav" aria-label="Primary">
+          <a href="#preset" data-i18n="navPreset">Preset 7.3</a>
+          <a href="#split" data-i18n="navSplit">Tách khớp 3D</a>
+          <a href="#cost" data-i18n="navCost">Chi phí VN</a>
+          <a href="#download" data-i18n="navDownload">Tải xuống</a>
+        </nav>
+
+        <div class="header-actions">
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" class="lang-btn active" data-lang="vi">VI</button>
+            <button type="button" class="lang-btn" data-lang="en">EN</button>
+          </div>
+          <a
+            href="https://github.com/devbaoo/invora-print-studio"
+            target="_blank"
+            rel="noopener"
+            class="btn btn-secondary btn-sm"
+          >
+            GitHub
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <h1 data-i18n="heroTitle">Chuẩn bị file in 3D chính xác cho Creality SPARKX i7.</h1>
+            <p class="hero-lead" data-i18n="heroLead">
+              Thả file .3mf, .stl hoặc .obj để phân tích hình học, xuất preset Creality Print 7.3 dễ tháo support, tách khớp đa mảnh kín khối và tính đúng tiền nhựa lẫn tiền điện EVN.
+            </p>
+            <div class="hero-cta">
+              <a
+                id="hero-download-btn"
+                href="https://github.com/devbaoo/invora-print-studio/releases/latest"
+                class="btn btn-primary"
+              >
+                <span data-i18n="downloadBtn">Tải cho Windows (.exe)</span>
+                <span id="release-ver" class="mono-pill">v0.4.0</span>
+              </a>
+              <a
+                href="https://github.com/devbaoo/invora-print-studio"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-secondary"
+                data-i18n="sourceBtn"
+              >
+                Xem mã nguồn
+              </a>
+            </div>
+            <p class="hero-meta" data-i18n="heroMeta">
+              Windows 10/11 · File độc lập ~6.6 MB (Rust + Tauri v2) · Tự động cập nhật từ GitHub Releases
+            </p>
+          </div>
+        </div>
+
+        <div class="container hero-showcase">
+          <div class="app-frame">
+            <img
+              src="assets/ui_v4_analyze_light.png"
+              alt="Giao diện Invora Print Studio v0.4.0 chế độ sáng đang phân tích mô hình Goku"
+              width="1380"
+              height="860"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 1: Preset Audit -->
+      <section id="preset" class="section">
+        <div class="container split-layout">
+          <div class="section-copy">
+            <h2 data-i18n="presetTitle">Preset sinh từ hình học thật, support bóc sạch không phá tóc mô hình.</h2>
+            <p data-i18n="presetDesc">
+              Thay vì dùng một bộ thông số chung, app đọc toàn bộ lưới tam giác trong file .3mf để nhận diện tượng chi tiết cao, lược răng mảnh hay vỏ kỹ thuật, rồi tự áp tốc độ overhang, lớp tiếp xúc support và quạt làm mát 100% đúng chuẩn Creality Print 7.3.
+            </p>
+            <dl class="spec-list">
+              <div>
+                <dt data-i18n="specFigurineDt">Tượng tóc chi tiết (Goku 159 mm)</dt>
+                <dd class="mono">0.12 mm · tree_slim · XY 0.40 mm · Fan 100%</dd>
+              </div>
+              <div>
+                <dt data-i18n="specCombDt">Lược / Răng mảnh</dt>
+                <dd class="mono">Arachne · 4 walls · Support Off · No scarf</dd>
+              </div>
+              <div>
+                <dt data-i18n="specMeshDt">Mesh nặng ≥ 500k tam giác</dt>
+                <dd class="mono">resolution = 0.012 · enable_arc_fitting = 1</dd>
+              </div>
+            </dl>
+          </div>
+          <div class="media-frame">
+            <img
+              src="assets/ui_v4_preset_light.png"
+              alt="Tab cấu hình Preset Creality Print 7.3 trong Invora Print Studio"
+              loading="lazy"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Interactive Goku Before/After Joint Split -->
+      <section id="split" class="section section-alt">
+        <div class="container">
+          <div class="section-header-wide">
+            <h2 data-i18n="splitTitle">Tách khớp 3D kín khối, lắp khít không hở sau khi in.</h2>
+            <p data-i18n="splitDesc">
+              Kéo thanh trượt dưới đây để so sánh trực tiếp mô hình Goku 1,45 triệu tam giác trước và sau khi tách bằng khớp chốt khóa chữ D chống xoay. Nửa trên tự động xoay úp phẳng lên bàn in và đã kiểm chứng kín khối (watertight) trong SolidCraft.
+            </p>
+          </div>
+
+          <div class="compare-wrap">
+            <div class="compare-stage" id="compare-stage" aria-label="So sánh trước và sau khi tách khớp Goku">
+              <img
+                src="assets/goku_after_iso.png"
+                alt="Goku sau khi tách khớp chốt khóa chữ D"
+                class="compare-img"
+              />
+              <div class="compare-overlay" id="compare-overlay">
+                <img
+                  src="assets/goku_before_iso.png"
+                  alt="Goku nguyên khối trước khi tách khớp"
+                  class="compare-img"
+                />
+              </div>
+              <span class="compare-tag tag-left" data-i18n="beforeTag">Trước khi tách</span>
+              <span class="compare-tag tag-right" data-i18n="afterTag">Sau khi tách (KeyedPeg)</span>
+              <div class="compare-divider" id="compare-divider" role="slider" tabindex="0" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50" aria-label="Kéo để so sánh trước và sau">
+                <div class="compare-knob" aria-hidden="true">↔</div>
+              </div>
+            </div>
+
+            <div class="verify-bar">
+              <div>
+                <span class="verify-label" data-i18n="vWatertight">Kín khối (SolidCraft)</span>
+                <strong class="mono">100% Watertight</strong>
+              </div>
+              <div>
+                <span class="verify-label" data-i18n="vVolErr">Sai số thể tích</span>
+                <strong class="mono">0.00197%</strong>
+              </div>
+              <div>
+                <span class="verify-label" data-i18n="vGap">Khe hở mặt cắt</span>
+                <strong class="mono">0.00098 mm</strong>
+              </div>
+              <div>
+                <span class="verify-label" data-i18n="vDepth">Chiều sâu chốt khóa</span>
+                <strong class="mono">7.19 mm</strong>
+              </div>
+            </div>
+          </div>
+
+          <!-- Phase 2.5 Click-to-place local cut disc -->
+          <div class="split-layout phase25-block">
+            <div class="media-frame">
+              <img
+                src="assets/ui_v45_split_discs.png"
+                alt="Chạm trực tiếp lên mô hình 3D để đặt đĩa cắt cục bộ cho cổ và hai vai"
+                loading="lazy"
+              />
+            </div>
+            <div class="section-copy">
+              <h3 data-i18n="p25Title">Chạm thẳng lên vai, cổ hoặc chân để đặt vùng cắt cục bộ.</h3>
+              <p data-i18n="p25Desc">
+                Với mô hình toàn thân có tay chân, bạn không cần nhập tọa độ phức tạp: bật chế độ Chạm lên 3D và click đúng khớp muốn tách. Đĩa cắt cục bộ chỉ cắt đứt riêng nhánh nằm trong vòng tròn bán kính R, giữ nguyên phần thân còn lại kín khối và hỗ trợ cắt liên hoàn ra nhiều mảnh.
+              </p>
+              <ul class="clean-list">
+                <li data-i18n="p25Li1">Tự động gợi ý các điểm thắt cổ chai (cổ, eo, vai trái/phải) chỉ với 1 click</li>
+                <li data-i18n="p25Li2">3 kiểu khớp: Chốt côn tự định tâm, Chốt khóa chữ D, Đuôi én khóa trượt</li>
+                <li data-i18n="p25Li3">Xuất trực tiếp file .3mf đã xếp bàn in hoặc mở sang SolidCraft</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Costing -->
+      <section id="cost" class="section">
+        <div class="container split-layout">
+          <div class="section-copy">
+            <h2 data-i18n="costTitle">Biết ngay chi phí từng bản in theo giá nhựa Việt Nam & biểu giá điện EVN.</h2>
+            <p data-i18n="costDesc">
+              Tự động đọc số gram nhựa và giờ in từ Slicer CLI (OrcaSlicer / Bambu Studio / PrusaSlicer) hoặc metadata .3mf, fallback về ước tính hình học hiệu chuẩn khi chỉ có Creality Print GUI.
+            </p>
+            <div class="price-table">
+              <div class="price-row">
+                <span>PETG Basic / Silk / Matte</span>
+                <span class="mono">110.000 – 130.000 ₫/kg</span>
+              </div>
+              <div class="price-row">
+                <span>PLA phổ thông</span>
+                <span class="mono">140.000 – 150.000 ₫/kg</span>
+              </div>
+              <div class="price-row">
+                <span>PLA+</span>
+                <span class="mono">160.000 – 170.000 ₫/kg</span>
+              </div>
+              <div class="price-row">
+                <span data-i18n="priceMore">+ 10 loại nhựa khác & Điện EVN 5 bậc + VAT</span>
+                <span class="mono">150 W · QĐ 2892/BCT</span>
+              </div>
+            </div>
+          </div>
+          <div class="media-frame">
+            <img
+              src="assets/ui_v4_cost_light.png"
+              alt="Tab tính chi phí nhựa và tiền điện EVN trong Invora Print Studio"
+              loading="lazy"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Dark mode & Auto-update download -->
+      <section id="download" class="section section-dark">
+        <div class="container split-layout">
+          <div class="media-frame dark-frame">
+            <img
+              src="assets/ui_v4_setup_dark.png"
+              alt="Giao diện Dark Mode và tính năng tự động cập nhật từ GitHub Releases"
+              loading="lazy"
+            />
+          </div>
+          <div class="section-copy">
+            <h2 data-i18n="dlTitle">Cài một lần, tự động cập nhật khi có phiên bản mới.</h2>
+            <p data-i18n="dlDesc">
+              Chuyển nhanh giữa giao diện Sáng ấm và Tối sâu, song ngữ Việt/Anh. Khi có bản phát hành mới trên GitHub Releases, ứng dụng tự thông báo, tải tệp thực thi mới và khởi động lại mà không cần cài thủ công.
+            </p>
+            <div class="hero-cta">
+              <a
+                id="footer-download-btn"
+                href="https://github.com/devbaoo/invora-print-studio/releases/latest"
+                class="btn btn-primary"
+                data-i18n="downloadLatest"
+              >
+                Tải Invora Print Studio mới nhất
+              </a>
+              <a
+                href="https://github.com/devbaoo/invora-print-studio/releases"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-dark-secondary"
+                data-i18n="allReleases"
+              >
+                Lịch sử phiên bản
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>Invora Print Studio · MIT License</span>
+        <div class="footer-links">
+          <a href="https://github.com/devbaoo/invora-print-studio" target="_blank" rel="noopener">Repository</a>
+          <a href="https://github.com/devbaoo/invora-print-studio/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/devbaoo/invora-print-studio/blob/main/docs/AUDIT_REPORT.md" target="_blank" rel="noopener">Preset Audit</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>
