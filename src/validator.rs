@@ -268,6 +268,23 @@ fn get_scalar_str<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a str
     }
 }
 
+const PERCENT_KEYS: &[&str] = &[
+    "min_bead_width",
+    "min_feature_size",
+    "sparse_infill_density",
+    "scarf_joint_speed",
+    "seam_gap",
+    "ironing_flow",
+    "tree_support_top_rate",
+    "overhang_reverse_threshold",
+    "infill_wall_overlap",
+];
+
+fn is_four_part_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
     let sch = schema();
     let mut errors: Vec<String> = Vec::new();
@@ -278,6 +295,38 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
         match data.get(req) {
             Some(Value::String(s)) if !s.trim().is_empty() => {}
             _ => errors.push(format!("Missing or invalid required header key '{req}'.")),
+        }
+    }
+
+    if let Some(from) = get_scalar_str(data, "from") {
+        if from != "User" && from != "system" {
+            errors.push(format!("'from' must be 'User' or 'system', got '{from}'."));
+        }
+    }
+    if let Some(ver) = get_scalar_str(data, "version") {
+        if !is_four_part_version(ver) {
+            errors.push(format!(
+                "'version' must be 4 dot-separated numeric parts (e.g. 26.11.25.20), got '{ver}'."
+            ));
+        }
+    }
+    if let Some(res) = get_scalar_str(data, "resolution") {
+        if !res.parse::<f64>().is_ok_and(|r| (0.005..=0.05).contains(&r)) {
+            errors.push(format!("'resolution' must be a number in [0.005, 0.05], got '{res}'."));
+        }
+    }
+    for k in PERCENT_KEYS {
+        if let Some(s) = get_scalar_str(data, k) {
+            if s.trim_end_matches('%').parse::<f64>().is_err() {
+                errors.push(format!("'{k}' must be a number or '<number>%', got '{s}'."));
+            }
+        }
+    }
+    if let Some(s) = get_scalar_str(data, "small_perimeter_speed") {
+        if s.ends_with('%') && s.trim_end_matches('%').parse::<f64>().is_err() {
+            errors.push(format!("'small_perimeter_speed' must be '<number>%', got '{s}'."));
+        } else if !s.ends_with('%') && !s.parse::<f64>().is_ok_and(|n| n > 0.0) {
+            errors.push(format!("'small_perimeter_speed' must be a positive number or '<number>%', got '{s}'."));
         }
     }
 
@@ -372,8 +421,14 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
         }
     }
 
+    if get_scalar_str(data, "seam_slope_type") == Some("none")
+        && data.contains_key("scarf_joint_speed")
+    {
+        warnings.push("scarf_joint_speed is ignored when seam_slope_type='none'.".to_string());
+    }
+
     if let Some(sst) = get_scalar_str(data, "seam_slope_type") {
-        if sst != "none" && get_scalar_str(data, "wipe_before_external_loop") == Some("1") {
+        if sst != "none" &&get_scalar_str(data, "wipe_before_external_loop") == Some("1") {
             warnings.push(
                 "Scarf seam active with wipe_before_external_loop='1': creates a visible lip/scar at scarf start. Set wipe_before_external_loop='0'."
                     .to_string(),
@@ -433,6 +488,24 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
                 "enable_support='1' is missing mandatory Easy-Breakaway support keys: {:?}",
                 missing
             ));
+        }
+
+        if let (Some(style), Some(ty)) = (
+            get_scalar_str(data, "support_style"),
+            get_scalar_str(data, "support_type"),
+        ) {
+            let want = match style {
+                "organic" | "tree_slim" | "tree_hybrid" => Some("tree("),
+                "snug" | "default" | "grid" => Some("normal("),
+                _ => None,
+            };
+            if let Some(prefix) = want {
+                if !ty.starts_with(prefix) {
+                    errors.push(format!(
+                        "support_style='{style}' requires support_type starting with '{prefix}', got '{ty}'."
+                    ));
+                }
+            }
         }
 
         if get_scalar_str(data, "tree_support_adaptive_layer_height") != Some("0") {
@@ -505,6 +578,107 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
         valid: errors.is_empty(),
         errors,
         warnings,
+    }
+}
+
+const FILAMENT_ARRAY_KEYS: &[&str] = &[
+    "filament_settings_id",
+    "nozzle_temperature",
+    "nozzle_temperature_initial_layer",
+    "textured_plate_temp_initial_layer",
+    "fan_min_speed",
+    "fan_max_speed",
+    "overhang_fan_speed",
+    "overhang_fan_threshold",
+    "enable_overhang_bridge_fan",
+    "slow_down_for_layer_cooling",
+    "slow_down_layer_time",
+    "slow_down_min_speed",
+    "support_material_interface_fan_speed",
+    "filament_max_volumetric_speed",
+];
+
+const FILAMENT_SCALAR_KEYS: &[&str] = &[
+    "base_id",
+    "from",
+    "inherits",
+    "is_custom_defined",
+    "name",
+    "setting_id",
+    "filament_id",
+    "type",
+    "version",
+];
+
+pub fn validate_filament_preset(data: &Map<String, Value>) -> ValidationResult {
+    let mut errors: Vec<String> = Vec::new();
+
+    for req in ["name", "from", "inherits", "version"] {
+        match data.get(req) {
+            Some(Value::String(s)) if !s.trim().is_empty() => {}
+            _ => errors.push(format!("Missing or invalid required header key '{req}'.")),
+        }
+    }
+    if data.get("type").and_then(Value::as_str) != Some("filament") {
+        errors.push("'type' must be 'filament'.".to_string());
+    }
+    if !matches!(data.get("from").and_then(Value::as_str), Some("User" | "system") | None) {
+        errors.push("'from' must be 'User' or 'system'.".to_string());
+    }
+    if let Some(ver) = data.get("version").and_then(Value::as_str) {
+        if !is_four_part_version(ver) {
+            errors.push(format!("'version' must be 4 dot-separated numeric parts, got '{ver}'."));
+        }
+    }
+    match data.get("compatible_printers") {
+        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => {}
+        _ => errors.push("'compatible_printers' must be a non-empty list of strings.".to_string()),
+    }
+
+    for (k, v) in data {
+        if k == "compatible_printers" {
+            continue;
+        }
+        if FILAMENT_ARRAY_KEYS.contains(&k.as_str()) {
+            let ok = matches!(v, Value::Array(a) if a.len() == 1 && a[0].is_string());
+            if !ok {
+                errors.push(format!("Filament key '{k}' MUST be a 1-element list of strings, got {v}"));
+            }
+        } else if FILAMENT_SCALAR_KEYS.contains(&k.as_str()) {
+            if !v.is_string() {
+                errors.push(format!("Filament key '{k}' MUST be a JSON string, got {v}"));
+            }
+        } else {
+            errors.push(format!("Unknown key '{k}' is not in the Creality Print 7.3 filament allowlist."));
+        }
+    }
+    let scalar = |k: &str| match data.get(k) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(a)) if a.len() == 1 => a[0].as_str().map(str::to_string),
+        _ => None,
+    };
+    for (keys, lo, hi) in [
+        (&["fan_min_speed", "fan_max_speed", "overhang_fan_speed", "support_material_interface_fan_speed"][..], 0.0, 100.0),
+        (&["nozzle_temperature", "nozzle_temperature_initial_layer"][..], 150.0, 320.0),
+    ] {
+        for k in keys {
+            if let Some(s) = scalar(k) {
+                if !s.trim().parse::<f64>().is_ok_and(|n| (lo..=hi).contains(&n)) {
+                    errors.push(format!("Filament key '{k}' must be a number in [{lo}, {hi}], got '{s}'."));
+                }
+            }
+        }
+    }
+    for k in FILAMENT_ARRAY_KEYS {
+        if *k != "filament_max_volumetric_speed" && !data.contains_key(*k) {
+            errors.push(format!("Missing required filament key '{k}'."));
+        }
+    }
+
+    ValidationResult {
+        valid: errors.is_empty(),
+        errors,
+        warnings: vec![],
     }
 }
 

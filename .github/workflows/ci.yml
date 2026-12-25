@@ -26,10 +26,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --lib
+        run: cargo test
 
       - name: Check all targets
-        run: cargo check --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
   release:
     name: Build Windows Release Binary
@@ -54,12 +54,12 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sparkx-preset-drop-windows-x86_64
-          path: target/release/sparkx-preset-drop.exe
+          name: invora-studio-windows-x86_64
+          path: target/release/invora-studio.exe
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/sparkx-preset-drop.exe
+          files: target/release/invora-studio.exe
           generate_release_notes: true

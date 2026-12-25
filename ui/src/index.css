@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  /* Precision Light / Warm Studio palette */
+  --studio-bg: #f4f3ef;
+  --studio-surface: #ffffff;
+  --studio-well: #eceae3;
+  --studio-well-hover: #e4e1d8;
+  --studio-border: #e2dfd7;
+  --studio-border-strong: #d0ccc0;
+  --studio-ink: #171614;
+  --studio-ink-secondary: #5c584f;
+  --studio-ink-muted: #8a857b;
+  --studio-accent: #c86d14;
+  --studio-accent-hover: #b25e0e;
+  --studio-accent-soft: rgba(200, 109, 20, 0.11);
+  --studio-accent-ink: #92400e;
+  --studio-ok: #15803d;
+  --studio-ok-soft: rgba(21, 128, 61, 0.11);
+  --studio-warn: #b45309;
+  --studio-warn-soft: rgba(180, 83, 9, 0.12);
+  --studio-err: #b91c1c;
+  --studio-err-soft: rgba(185, 28, 28, 0.11);
+
+  /* Viewport canvas */
+  --viewport-bg: #ebe9e2;
+
+  /* Emil Kowalski custom easing curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+  /* Typography */
+  --font-sans: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.dark {
+  --studio-bg: #111110;
+  --studio-surface: #191816;
+  --studio-well: #22211e;
+  --studio-well-hover: #2b2926;
+  --studio-border: #2c2a26;
+  --studio-border-strong: #3d3a34;
+  --studio-ink: #f4f3ef;
+  --studio-ink-secondary: #aba69b;
+  --studio-ink-muted: #787368;
+  --studio-accent: #ea9a2e;
+  --studio-accent-hover: #f3ab46;
+  --studio-accent-soft: rgba(234, 154, 46, 0.15);
+  --studio-accent-ink: #fbd38d;
+  --studio-ok: #4ade80;
+  --studio-ok-soft: rgba(74, 222, 128, 0.13);
+  --studio-warn: #fbbf24;
+  --studio-warn-soft: rgba(251, 191, 36, 0.14);
+  --studio-err: #f87171;
+  --studio-err-soft: rgba(248, 113, 113, 0.14);
+
+  --viewport-bg: #151412;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--studio-bg);
+  color: var(--studio-ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile press feedback (Emil Kowalski) */
+.studio-btn {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease;
+  user-select: none;
+}
+
+.studio-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.studio-btn:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--studio-accent);
+  outline-offset: 2px;
+}
+
+/* Precision range slider */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--studio-border-strong);
+  cursor: pointer;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--studio-surface);
+  border: 2px solid var(--studio-accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 140ms var(--ease-out), box-shadow 140ms ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].studio-slider:active::-webkit-slider-thumb {
+  transform: scale(0.96);
+}
+
+/* Subtle native-feel scrollbar */
+.studio-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: var(--studio-border-strong);
+  border-radius: 999px;
+}
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--studio-ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

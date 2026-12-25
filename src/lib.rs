@@ -1,17 +1,29 @@
 pub mod analyzer;
+pub mod costing;
 pub mod installer;
+pub mod mesh;
 pub mod preset;
+pub mod preview3d;
+pub mod slicer;
+pub mod solidcraft;
+pub mod splitter;
 pub mod validator;
 
 pub use analyzer::{
     analyze_3mf, AnalysisReport, Archetype, BBoxMm, Classification, ColorAnalysis,
     OverhangMetrics, SlicingRecommendations, ThinFeatureMetrics,
 };
+pub use costing::{
+    compute_cost_breakdown, filament_catalog, CalFactor, CalibrationStore, CostBreakdown,
+    CostSource, EvnTariff, FilamentSpec, PowerSettings, PriceStore, EVN_TARIFF_EFFECTIVE,
+};
 pub use installer::{
     discover_creality_env, export_next_to_3mf, export_preset_json, format_preset_json_pretty,
     install_filament_preset, install_process_preset, resolve_filament_base_id, resolve_inherits,
     reveal_in_explorer, CrealityEnv, InstallReport,
 };
+pub use mesh::{load_parts, write_3mf, Mesh, PartMesh};
+pub use preview3d::{OrbitCamera, PreviewPart, Viewport3D};
 pub use preset::{
     estimate_cost, generate_companion_filament_preset, generate_process_preset,
     sanitize_preset_name_from_path, snap_layer_height, BrimOverride, CompanionChecks,
@@ -19,8 +31,17 @@ pub use preset::{
     LayerHeightChoice, Material, OrientationMode, PresetRequest, SupportInterfaceMaterial,
     SupportModeOverride, ToggleOverride,
 };
+pub use slicer::{
+    discover_slicer, parse_3mf_slicer_metadata, parse_gcode_footer, slice_with_cli, SlicerBinary,
+    SlicerKind, SlicerMetrics,
+};
+pub use solidcraft::{export_and_launch_solidcraft, find_solidcraft, SolidCraftLaunchOutcome};
+pub use splitter::{
+    arrange_for_plate, split, split_multi, split_parts, split_plane_only, suggest_cuts, CutSpec, JointKind,
+    JointSite, MultiSplitPart, MultiSplitResult, SplitMode, SplitParams, SplitReport, SplitResult,
+};
 pub use validator::{
-    schema, validate_preset, validate_preset_json_str, CrealitySchema, ValidationResult,
+    schema, validate_filament_preset, validate_preset, validate_preset_json_str, CrealitySchema, ValidationResult,
 };
 
 #[cfg(test)]
@@ -43,7 +64,7 @@ mod tests {
         fn new_file(file_name: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "sparkx_preset_drop_test_{}_{}",
+                "invora_studio_test_{}_{}",
                 std::process::id(),
                 seq
             ));
@@ -56,7 +77,7 @@ mod tests {
         fn new_dir(label: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "sparkx_preset_drop_{}_{}_{}",
+                "invora_studio_{}_{}_{}",
                 label,
                 std::process::id(),
                 seq
@@ -639,6 +660,37 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("support_interface_spacing")));
+    }
+
+    #[test]
+    fn test_validator_hardening_and_filament() {
+        let env = CrealityEnv::default();
+        let fp = generate_companion_filament_preset(Material::Petg, "SPARKX i7", "0.4", &env);
+        let res = validate_filament_preset(&fp.preset);
+        assert!(res.valid, "{:?}", res.errors);
+        let mut bad = fp.preset.clone();
+        bad.insert("fan_max_speed".to_string(), json!("100"));
+        bad.insert("bogus".to_string(), json!("1"));
+        assert_eq!(validate_filament_preset(&bad).errors.len(), 2);
+
+        let base = generate_process_preset(&PresetRequest::default(), None, &env)
+            .expect("gen")
+            .preset;
+        let mut p = base.clone();
+        p.insert("resolution".to_string(), json!("0.5"));
+        p.insert("seam_gap".to_string(), json!("abc%"));
+        p.insert("version".to_string(), json!("1.2.3"));
+        p.insert("from".to_string(), json!("custom"));
+        let res = validate_preset(&p);
+        for key in ["resolution", "seam_gap", "version", "'from'"] {
+            assert!(res.errors.iter().any(|e| e.contains(key)), "{key}: {:?}", res.errors);
+        }
+
+        let mut s = base;
+        s.insert("enable_support".to_string(), json!("1"));
+        s.insert("support_style".to_string(), json!("organic"));
+        s.insert("support_type".to_string(), json!("normal(auto)"));
+        assert!(validate_preset(&s).errors.iter().any(|e| e.contains("support_type")));
     }
 
     #[test]

@@ -1,0 +1,1115 @@
+use glam::Vec3;
+use invora_print_studio::{
+    analyze_3mf, compute_cost_breakdown, discover_creality_env, discover_slicer,
+    export_and_launch_solidcraft, export_next_to_3mf, export_preset_json, filament_catalog,
+    find_solidcraft, generate_companion_filament_preset, generate_process_preset,
+    install_filament_preset, install_process_preset, load_parts, parse_3mf_slicer_metadata,
+    reveal_in_explorer, slice_with_cli, split_multi, split_parts, suggest_cuts, write_3mf, AnalysisReport,
+    CalibrationStore, CostBreakdown, CostEstimate, CrealityEnv, CutSpec, GeneratedPresetBundle,
+    JointKind, Material, Mesh, MultiSplitPart, PartMesh, PowerSettings, PresetRequest, PriceStore, SlicerBinary, SlicerMetrics, SplitMode,
+    SplitParams, SplitReport, EVN_TARIFF_EFFECTIVE,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::State;
+
+struct AppState {
+    current_file: Option<PathBuf>,
+    is_3mf: bool,
+    parts: Vec<PartMesh>,
+    split_out: Vec<PartMesh>,
+    analysis: Option<AnalysisReport>,
+    slicer_metrics: Option<SlicerMetrics>,
+    env: CrealityEnv,
+    slicer_bin: Option<SlicerBinary>,
+    prices: PriceStore,
+    calibration: CalibrationStore,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            current_file: None,
+            is_3mf: false,
+            parts: Vec::new(),
+            split_out: Vec::new(),
+            analysis: None,
+            slicer_metrics: None,
+            env: discover_creality_env(),
+            slicer_bin: discover_slicer(None),
+            prices: PriceStore::load(),
+            calibration: CalibrationStore::load(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogItemDto {
+    pub id: String,
+    pub material: Material,
+    pub name: String,
+    pub min_vnd_per_kg: f64,
+    pub default_vnd_per_kg: f64,
+    pub max_vnd_per_kg: f64,
+    pub current_vnd_per_kg: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SampleFileDto {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub size_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentDto {
+    pub creality: CrealityEnv,
+    pub slicer_name: Option<String>,
+    pub slicer_path: Option<String>,
+    pub solidcraft_path: Option<String>,
+    pub evn_effective: String,
+    pub catalog: Vec<CatalogItemDto>,
+    pub samples: Vec<SampleFileDto>,
+    pub app_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewPartDto {
+    pub name: String,
+    pub is_part_b: bool,
+    pub part_index: usize,
+    pub explode_dir: [f32; 3],
+    pub triangle_count: usize,
+    /// Flat `[x0, y0, z0, x1, y1, z1, ...]` non-indexed triangle vertices (already Y-up or Z-up raw mm).
+    pub positions: Vec<f32>,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshSummaryDto {
+    pub part_count: usize,
+    pub total_triangles: usize,
+    pub bbox_mm: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub volume_cm3: f64,
+    pub all_watertight: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlicerMetricsDto {
+    pub filament_g: f64,
+    pub print_hours: f64,
+    pub source_label: String,
+}
+
+impl From<&SlicerMetrics> for SlicerMetricsDto {
+    fn from(m: &SlicerMetrics) -> Self {
+        Self {
+            filament_g: m.filament_g,
+            print_hours: m.print_hours,
+            source_label: m.source_label.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadModelResponse {
+    pub file_path: String,
+    pub file_name: String,
+    pub is_3mf: bool,
+    pub mesh_summary: MeshSummaryDto,
+    pub analysis: Option<AnalysisReport>,
+    pub bundle: Option<GeneratedPresetBundle>,
+    pub bundle_error: Option<String>,
+    pub slicer_metrics: Option<SlicerMetricsDto>,
+    pub cost: CostBreakdown,
+    pub preview_parts: Vec<PreviewPartDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplitRequestDto {
+    pub mode: String, // "auto" | "manual_z"
+    pub z_mm: f32,
+    pub joint: String, // "tapered" | "keyed" | "dovetail"
+    pub radial_clear: f32,
+    pub axial_clear: f32,
+    pub chamfer: f32,
+    pub min_wall: f32,
+    pub arrange_plate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JointSiteDto {
+    pub id: usize,
+    pub center: [f32; 3],
+    pub radius_mm: f32,
+    pub depth_mm: f32,
+    pub wall_mm: f32,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitReportDto {
+    pub plane_origin: [f32; 3],
+    pub plane_normal: [f32; 3],
+    pub cap_area_mm2: f32,
+    pub joints: Vec<JointSiteDto>,
+    pub min_wall_ok: bool,
+    pub warnings: Vec<String>,
+    pub watertight_a: bool,
+    pub watertight_b: bool,
+    pub orig_volume_mm3: f64,
+    pub vol_a_mm3: f64,
+    pub vol_b_mm3: f64,
+    pub volume_error_pct: f64,
+    pub min_measured_wall_mm: f32,
+    pub cap_gap_mm: f32,
+    pub measured_radial_clear_mm: f32,
+    pub measured_axial_clear_mm: f32,
+    pub interlock_depth_mm: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitResponseDto {
+    pub report: SplitReportDto,
+    pub part_count: usize,
+    pub preview_parts: Vec<PreviewPartDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutSpecDto {
+    pub id: usize,
+    pub label: String,
+    pub origin: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius_mm: Option<f32>,
+    pub joint: String,
+    pub radial_clear: f32,
+    pub axial_clear: f32,
+    pub chamfer: f32,
+    pub min_wall: f32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiSplitResponseDto {
+    pub part_count: usize,
+    pub all_watertight: bool,
+    pub warnings: Vec<String>,
+    pub reports: Vec<SplitReportDto>,
+    pub preview_parts: Vec<PreviewPartDto>,
+}
+
+fn joint_from_str(s: &str) -> JointKind {
+    match s {
+        "keyed" => JointKind::KeyedPeg,
+        "dovetail" => JointKind::Dovetail,
+        _ => JointKind::TaperedPeg,
+    }
+}
+
+fn joint_to_str(j: JointKind) -> &'static str {
+    match j {
+        JointKind::KeyedPeg => "keyed",
+        JointKind::Dovetail => "dovetail",
+        JointKind::TaperedPeg => "tapered",
+    }
+}
+
+impl From<&CutSpec> for CutSpecDto {
+    fn from(c: &CutSpec) -> Self {
+        Self {
+            id: c.id,
+            label: c.label.clone(),
+            origin: c.origin.to_array(),
+            normal: c.normal.to_array(),
+            radius_mm: c.radius_mm,
+            joint: joint_to_str(c.joint).to_string(),
+            radial_clear: c.radial_clear,
+            axial_clear: c.axial_clear,
+            chamfer: c.chamfer,
+            min_wall: c.min_wall,
+            enabled: true,
+        }
+    }
+}
+
+impl From<CutSpecDto> for CutSpec {
+    fn from(c: CutSpecDto) -> Self {
+        Self {
+            id: c.id,
+            label: c.label,
+            origin: Vec3::from(c.origin),
+            normal: Vec3::from(c.normal),
+            radius_mm: c.radius_mm,
+            joint: joint_from_str(&c.joint),
+            radial_clear: c.radial_clear,
+            axial_clear: c.axial_clear,
+            chamfer: c.chamfer,
+            min_wall: c.min_wall,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionOutcomeDto {
+    pub ok: bool,
+    pub message: String,
+    pub paths: Vec<String>,
+}
+
+fn build_preview_parts(parts: &[PartMesh]) -> Vec<PreviewPartDto> {
+    preview_dtos(parts.iter().map(|p| (p, None)))
+}
+
+fn build_multi_preview_parts(parts: &[MultiSplitPart]) -> Vec<PreviewPartDto> {
+    preview_dtos(parts.iter().map(|p| (&p.part, Some(p.explode_dir))))
+}
+
+fn preview_dtos<'a>(
+    parts: impl Iterator<Item = (&'a PartMesh, Option<Vec3>)>,
+) -> Vec<PreviewPartDto> {
+    const MAX_TRIS_PER_PART: usize = 80_000;
+    parts
+        .enumerate()
+        .map(|(part_index, (p, dir))| {
+            let total = p.mesh.t.len();
+            let step = (total / MAX_TRIS_PER_PART).max(1);
+            let out_tris = (total + step - 1) / step;
+            let mut positions = Vec::with_capacity(out_tris * 9);
+            for (idx, tri) in p.mesh.t.iter().enumerate() {
+                if idx % step != 0 {
+                    continue;
+                }
+                let a = p.mesh.v[tri[0] as usize];
+                let b = p.mesh.v[tri[1] as usize];
+                let c = p.mesh.v[tri[2] as usize];
+                positions.extend_from_slice(&[a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z]);
+            }
+            let (bmin, bmax) = p
+                .mesh
+                .bbox()
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            let is_part_b = p.name.ends_with("_B");
+            let dir = dir.unwrap_or(if is_part_b { Vec3::Z } else { Vec3::ZERO });
+            PreviewPartDto {
+                name: p.name.clone(),
+                is_part_b,
+                part_index,
+                explode_dir: dir.to_array(),
+                triangle_count: total,
+                positions,
+                bbox_min: [bmin.x, bmin.y, bmin.z],
+                bbox_max: [bmax.x, bmax.y, bmax.z],
+            }
+        })
+        .collect()
+}
+
+fn mesh_volume_mm3(m: &Mesh) -> f64 {
+    let mut sum = 0.0f64;
+    for &[i0, i1, i2] in &m.t {
+        let a = m.v[i0 as usize].as_dvec3();
+        let b = m.v[i1 as usize].as_dvec3();
+        let c = m.v[i2 as usize].as_dvec3();
+        sum += a.dot(b.cross(c));
+    }
+    (sum / 6.0).abs()
+}
+
+fn summarize_parts(parts: &[PartMesh]) -> MeshSummaryDto {
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut total_tris = 0usize;
+    let mut vol_mm3 = 0.0f64;
+    let mut all_wt = !parts.is_empty();
+
+    for p in parts {
+        total_tris += p.mesh.t.len();
+        vol_mm3 += mesh_volume_mm3(&p.mesh);
+        if !p.mesh.is_watertight() {
+            all_wt = false;
+        }
+        if let Some((lo, hi)) = p.mesh.bbox() {
+            bmin = bmin.min(lo);
+            bmax = bmax.max(hi);
+        }
+    }
+    if !bmin.is_finite() {
+        bmin = Vec3::ZERO;
+        bmax = Vec3::ZERO;
+    }
+    let ext = bmax - bmin;
+    MeshSummaryDto {
+        part_count: parts.len(),
+        total_triangles: total_tris,
+        bbox_mm: [ext.x as f64, ext.y as f64, ext.z as f64],
+        bbox_min: [bmin.x as f64, bmin.y as f64, bmin.z as f64],
+        bbox_max: [bmax.x as f64, bmax.y as f64, bmax.z as f64],
+        volume_cm3: vol_mm3 / 1000.0,
+        all_watertight: all_wt,
+    }
+}
+
+fn synthetic_cost_estimate_from_parts(parts: &[PartMesh], req: &PresetRequest) -> CostEstimate {
+    let summary = summarize_parts(parts);
+    let lh = req
+        .layer_height
+        .as_mm_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.16);
+    let density = req.material.density_g_cm3();
+    // Shell + 15% infill heuristic (~0.42 fill factor on solid volume)
+    let fill_factor = 0.42;
+    let part_g = (summary.volume_cm3 * fill_factor * density).max(0.5);
+    let support_g = part_g * 0.08;
+    let total_g = (part_g + support_g) * req.batch_qty.max(1) as f64;
+    let per_unit_g = part_g + support_g;
+    // Rough flow rate heuristic for SPARKX i7 (~8.5 cm3/h at 0.16mm)
+    let cm3_per_hour = (8.5 * (lh / 0.16)).clamp(4.0, 18.0);
+    let extrusion_minutes = ((summary.volume_cm3 * fill_factor * 1.08) / cm3_per_hour * 60.0)
+        * req.batch_qty.max(1) as f64;
+    let total_print_hours = (extrusion_minutes / 60.0).max(0.1);
+    let price = req
+        .price_per_kg_vnd
+        .unwrap_or_else(|| req.material.default_price_per_kg_vnd());
+    let total_cost_vnd = (total_g / 1000.0) * price;
+    CostEstimate {
+        material: req.material.display_name().to_string(),
+        layer_height_mm: lh,
+        batch_qty: req.batch_qty.max(1),
+        part_g,
+        support_g,
+        purge_g: 0.0,
+        total_g,
+        per_unit_g,
+        waste_pct: 8.0,
+        extrusion_minutes,
+        cfs_swap_minutes: 0.0,
+        total_print_minutes: extrusion_minutes,
+        total_print_hours,
+        total_cost_vnd,
+        cost_per_unit_vnd: total_cost_vnd / req.batch_qty.max(1) as f64,
+        warnings: vec!["STL/OBJ geometry heuristic (no 3MF metadata)".to_string()],
+    }
+}
+
+fn compute_current_cost(
+    st: &AppState,
+    req: &PresetRequest,
+    power: &PowerSettings,
+    price_override: Option<f64>,
+) -> CostBreakdown {
+    let est = st
+        .analysis
+        .as_ref()
+        .and_then(|analysis| generate_process_preset(req, Some(analysis), &st.env).ok())
+        .and_then(|b| b.cost_estimate)
+        .unwrap_or_else(|| synthetic_cost_estimate_from_parts(&st.parts, req));
+    compute_cost_breakdown(
+        &est,
+        req.material,
+        price_override,
+        &st.prices,
+        &st.calibration,
+        st.slicer_metrics.as_ref(),
+        power,
+    )
+}
+
+fn discover_sample_files() -> Vec<SampleFileDto> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join("Downloads"));
+        dirs.push(h.join("Desktop").join("3D-print"));
+        dirs.push(h.join("Desktop").join("3D Print"));
+    }
+    let mut found = Vec::new();
+    for dir in dirs {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "3mf" | "stl" | "obj") {
+                    let size_mb = entry.metadata().map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("model")
+                        .to_string();
+                    found.push(SampleFileDto {
+                        name,
+                        path: p.to_string_lossy().to_string(),
+                        ext,
+                        size_mb: (size_mb * 100.0).round() / 100.0,
+                    });
+                }
+            }
+        }
+    }
+    // Prioritize Goku / Comb / smaller quick files first, cap at 6
+    found.sort_by(|a, b| {
+        let rank = |n: &str| {
+            let l = n.to_lowercase();
+            if l.contains("goku") && !l.contains("200mm") {
+                0
+            } else if l.contains("comb") {
+                1
+            } else if l.contains("goku") {
+                2
+            } else {
+                3
+            }
+        };
+        rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name))
+    });
+    found.truncate(6);
+    found
+}
+
+fn split_report_to_dto(r: &SplitReport) -> SplitReportDto {
+    SplitReportDto {
+        plane_origin: [r.plane_origin.x, r.plane_origin.y, r.plane_origin.z],
+        plane_normal: [r.plane_normal.x, r.plane_normal.y, r.plane_normal.z],
+        cap_area_mm2: r.cap_area_mm2,
+        joints: r
+            .joints
+            .iter()
+            .map(|j| JointSiteDto {
+                id: j.id,
+                center: [j.center_3d.x, j.center_3d.y, j.center_3d.z],
+                radius_mm: j.radius_mm,
+                depth_mm: j.depth_mm,
+                wall_mm: j.wall_mm,
+                kind: format!("{:?}", j.kind),
+            })
+            .collect(),
+        min_wall_ok: r.min_wall_ok,
+        warnings: r.warnings.clone(),
+        watertight_a: r.watertight_a,
+        watertight_b: r.watertight_b,
+        orig_volume_mm3: r.orig_volume_mm3,
+        vol_a_mm3: r.vol_a_mm3,
+        vol_b_mm3: r.vol_b_mm3,
+        volume_error_pct: r.volume_error_pct,
+        min_measured_wall_mm: r.min_measured_wall_mm,
+        cap_gap_mm: r.cap_gap_mm,
+        measured_radial_clear_mm: r.measured_radial_clear_mm,
+        measured_axial_clear_mm: r.measured_axial_clear_mm,
+        interlock_depth_mm: r.interlock_depth_mm,
+    }
+}
+
+#[tauri::command]
+fn get_environment(state: State<'_, Mutex<AppState>>) -> Result<EnvironmentDto, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    let catalog = filament_catalog()
+        .iter()
+        .map(|s| CatalogItemDto {
+            id: format!("{:?}", s.material),
+            material: s.material,
+            name: s.name.to_string(),
+            min_vnd_per_kg: s.min_vnd_per_kg,
+            default_vnd_per_kg: s.default_vnd_per_kg,
+            max_vnd_per_kg: s.max_vnd_per_kg,
+            current_vnd_per_kg: st.prices.price_per_kg(s.material),
+        })
+        .collect();
+    Ok(EnvironmentDto {
+        creality: st.env.clone(),
+        slicer_name: st.slicer_bin.as_ref().map(|b| format!("{:?}", b.kind)),
+        slicer_path: st
+            .slicer_bin
+            .as_ref()
+            .map(|b| b.path.to_string_lossy().to_string()),
+        solidcraft_path: find_solidcraft().map(|p| p.to_string_lossy().to_string()),
+        evn_effective: EVN_TARIFF_EFFECTIVE.to_string(),
+        catalog,
+        samples: discover_sample_files(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+#[tauri::command]
+async fn load_model(
+    path: String,
+    req: PresetRequest,
+    power: PowerSettings,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<LoadModelResponse, String> {
+    let pb = PathBuf::from(&path);
+    if !pb.is_file() {
+        return Err(format!("Không tìm thấy file: {path}"));
+    }
+    let env = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.env.clone()
+    };
+
+    // Run heavy mesh / 3MF analysis off the main thread
+    let pb_clone = pb.clone();
+    let req_clone = req.clone();
+    let (is_3mf, parts, analysis, metrics, bundle_res, preview_parts, mesh_summary) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let is_3mf = pb_clone
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+            let parts = load_parts(&pb_clone)?;
+            let mesh_summary = summarize_parts(&parts);
+            let preview_parts = build_preview_parts(&parts);
+            if !is_3mf {
+                return Ok((false, parts, None, None, None, preview_parts, mesh_summary));
+            }
+            let analysis = analyze_3mf(&pb_clone, req_clone.material.process_class(), 0.4, None)?;
+            let metrics = parse_3mf_slicer_metadata(&pb_clone);
+            let bundle_res = Some(generate_process_preset(&req_clone, Some(&analysis), &env));
+            Ok((
+                true,
+                parts,
+                Some(analysis),
+                metrics,
+                bundle_res,
+                preview_parts,
+                mesh_summary,
+            ))
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))??;
+
+    let (bundle, bundle_error) = match bundle_res {
+        Some(Ok(b)) => (Some(b), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.current_file = Some(pb.clone());
+    st.is_3mf = is_3mf;
+    st.parts = parts;
+    st.split_out.clear();
+    st.analysis = analysis.clone();
+    st.slicer_metrics = metrics.clone();
+
+    let cost = compute_current_cost(&st, &req, &power, None);
+    let file_name = pb
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model")
+        .to_string();
+
+    Ok(LoadModelResponse {
+        file_path: path,
+        file_name,
+        is_3mf,
+        mesh_summary,
+        analysis,
+        bundle,
+        bundle_error,
+        slicer_metrics: metrics.as_ref().map(SlicerMetricsDto::from),
+        cost,
+        preview_parts,
+    })
+}
+
+#[tauri::command]
+fn generate_preset_cmd(
+    req: PresetRequest,
+    power: PowerSettings,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<(GeneratedPresetBundle, CostBreakdown), String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+    let cost = compute_current_cost(&st, &req, &power, None);
+    Ok((bundle, cost))
+}
+
+#[tauri::command]
+fn export_preset_cmd(
+    req: PresetRequest,
+    next_to_file: bool,
+    custom_path: Option<String>,
+    overwrite: bool,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ActionOutcomeDto, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+    let out_path = if let Some(p) = custom_path {
+        let dest = PathBuf::from(p);
+        export_preset_json(&bundle.preset, &dest, overwrite)?;
+        dest
+    } else if next_to_file {
+        let src = st
+            .current_file
+            .as_ref()
+            .ok_or("Chưa mở file mô hình nào.")?;
+        export_next_to_3mf(&bundle.preset, src, overwrite)?
+    } else {
+        return Err("Cần chọn đường dẫn lưu hoặc xuất cạnh file gốc.".to_string());
+    };
+    let _ = reveal_in_explorer(&out_path);
+    Ok(ActionOutcomeDto {
+        ok: true,
+        message: format!("Đã xuất preset tới {}", out_path.display()),
+        paths: vec![out_path.to_string_lossy().to_string()],
+    })
+}
+
+#[tauri::command]
+fn install_preset_cmd(
+    req: PresetRequest,
+    include_filament: bool,
+    overwrite: bool,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ActionOutcomeDto, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    if !st.env.installed {
+        return Err("Không tìm thấy Creality Print 7.3 trên máy này.".to_string());
+    }
+    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+    let proc_rep = install_process_preset(&bundle.preset, &st.env, overwrite)?;
+    let mut paths: Vec<String> = proc_rep
+        .written_json_paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    if include_filament {
+        let fil = generate_companion_filament_preset(req.material, &req.printer, &req.nozzle, &st.env);
+        let fil_rep = install_filament_preset(&fil.preset, &st.env, overwrite)?;
+        paths.extend(
+            fil_rep
+                .written_json_paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string()),
+        );
+    }
+    Ok(ActionOutcomeDto {
+        ok: true,
+        message: format!(
+            "Đã cài {} file preset vào Creality Print {}. Hãy khởi động lại Creality Print để thấy preset mới.",
+            paths.len(),
+            st.env.version_label
+        ),
+        paths,
+    })
+}
+
+#[tauri::command]
+async fn split_model_cmd(
+    params: SplitRequestDto,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<SplitResponseDto, String> {
+    let parts = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        if st.parts.is_empty() {
+            return Err("Chưa có mô hình nào để cắt khớp.".to_string());
+        }
+        st.parts.clone()
+    };
+
+    let (split_out, report_dto, preview_parts) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for p in &parts {
+                if let Some((lo, hi)) = p.mesh.bbox() {
+                    bmin = bmin.min(lo);
+                    bmax = bmax.max(hi);
+                }
+            }
+            let mode = if params.mode == "manual_z" {
+                let cx = 0.5 * (bmin.x + bmax.x);
+                let cy = 0.5 * (bmin.y + bmax.y);
+                let cz = bmin.z + params.z_mm;
+                SplitMode::ManualPlane {
+                    origin: Vec3::new(cx, cy, cz),
+                    normal: Vec3::Z,
+                }
+            } else {
+                SplitMode::Auto
+            };
+            let joint = joint_from_str(&params.joint);
+            let sp = SplitParams {
+                mode,
+                joint,
+                radial_clear: params.radial_clear,
+                axial_clear: params.axial_clear,
+                chamfer: params.chamfer,
+                min_wall: params.min_wall,
+                arrange_plate: params.arrange_plate,
+                ..SplitParams::default()
+            };
+            let (out_parts, reports) = split_parts(&parts, &sp)?;
+            let first_rep = reports
+                .first()
+                .ok_or("Không tạo được báo cáo cắt khớp.")?;
+            let report_dto = split_report_to_dto(first_rep);
+            let preview_parts = build_preview_parts(&out_parts);
+            Ok((out_parts, report_dto, preview_parts))
+        })
+        .await
+        .map_err(|e| format!("Split task error: {e}"))??;
+
+    let part_count = split_out.len();
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.split_out = split_out;
+
+    Ok(SplitResponseDto {
+        report: report_dto,
+        part_count,
+        preview_parts,
+    })
+}
+
+#[tauri::command]
+fn suggest_cuts_cmd(state: State<'_, Mutex<AppState>>) -> Result<Vec<CutSpecDto>, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    Ok(suggest_cuts(&st.parts).iter().map(CutSpecDto::from).collect())
+}
+
+#[tauri::command]
+async fn split_multi_cmd(
+    cuts: Vec<CutSpecDto>,
+    arrange_plate: bool,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<MultiSplitResponseDto, String> {
+    let parts = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        if st.parts.is_empty() {
+            return Err("Chưa có mô hình nào để cắt khớp.".to_string());
+        }
+        st.parts.clone()
+    };
+    let specs: Vec<CutSpec> = cuts.into_iter().filter(|c| c.enabled).map(CutSpec::from).collect();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        split_multi(&parts, &specs, arrange_plate, [260.0, 260.0, 255.0])
+    })
+    .await
+    .map_err(|e| format!("Split task error: {e}"))??;
+
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.split_out = res.parts.iter().map(|p| p.part.clone()).collect();
+    Ok(MultiSplitResponseDto {
+        part_count: res.parts.len(),
+        all_watertight: res.all_watertight,
+        warnings: res.warnings,
+        reports: res.reports.iter().map(split_report_to_dto).collect(),
+        preview_parts: build_multi_preview_parts(&res.parts),
+    })
+}
+
+#[tauri::command]
+fn export_split_cmd(
+    out_path: Option<String>,
+    launch_solidcraft: bool,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ActionOutcomeDto, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    if st.split_out.is_empty() {
+        return Err("Hãy chạy Cắt mô hình trước khi xuất file.".to_string());
+    }
+    let dest = if let Some(p) = out_path {
+        PathBuf::from(p)
+    } else if let Some(src) = &st.current_file {
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model");
+        src.with_file_name(format!("{stem}_split.3mf"))
+    } else {
+        std::env::temp_dir().join("invora_split.3mf")
+    };
+    let refs: Vec<(&str, &Mesh)> = st
+        .split_out
+        .iter()
+        .map(|p| (p.name.as_str(), &p.mesh))
+        .collect();
+    if launch_solidcraft {
+        let outcome = export_and_launch_solidcraft(&refs, &dest, true)?;
+        Ok(ActionOutcomeDto {
+            ok: true,
+            message: outcome.message,
+            paths: vec![outcome.exported_3mf.to_string_lossy().to_string()],
+        })
+    } else {
+        write_3mf(&dest, &refs)?;
+        let _ = reveal_in_explorer(&dest);
+        Ok(ActionOutcomeDto {
+            ok: true,
+            message: format!("Đã xuất file tách khớp: {}", dest.display()),
+            paths: vec![dest.to_string_lossy().to_string()],
+        })
+    }
+}
+
+#[tauri::command]
+fn compute_cost_cmd(
+    req: PresetRequest,
+    power: PowerSettings,
+    price_override: Option<f64>,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<CostBreakdown, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned")?;
+    Ok(compute_current_cost(&st, &req, &power, price_override))
+}
+
+#[tauri::command]
+async fn run_slicer_cmd(
+    req: PresetRequest,
+    power: PowerSettings,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<(SlicerMetricsDto, CostBreakdown), String> {
+    let (file, slicer, bundle) = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        let file = st
+            .current_file
+            .clone()
+            .ok_or("Chưa mở file mô hình nào.")?;
+        let slicer = st
+            .slicer_bin
+            .clone()
+            .ok_or("Không tìm thấy CLI slicer (OrcaSlicer / Bambu Studio / PrusaSlicer) trên máy.")?;
+        let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+        (file, slicer, bundle)
+    };
+    let metrics =
+        tauri::async_runtime::spawn_blocking(move || slice_with_cli(&slicer, &file, &bundle, 60))
+            .await
+            .map_err(|e| format!("Slicer task error: {e}"))??;
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    let dto = SlicerMetricsDto::from(&metrics);
+    st.slicer_metrics = Some(metrics);
+    let cost = compute_current_cost(&st, &req, &power, None);
+    Ok((dto, cost))
+}
+
+#[tauri::command]
+fn save_prices_cmd(
+    prices: BTreeMap<String, f64>,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ActionOutcomeDto, String> {
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.prices.prices = prices;
+    st.prices
+        .save()
+        .map_err(|e| format!("Không lưu được bảng giá: {e}"))?;
+    Ok(ActionOutcomeDto {
+        ok: true,
+        message: "Đã lưu bảng giá nhựa vào %APPDATA%\\Invora\\prices.json".to_string(),
+        paths: vec![],
+    })
+}
+
+#[tauri::command]
+fn reveal_path_cmd(path: String) -> Result<(), String> {
+    reveal_in_explorer(Path::new(&path))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfoDto {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub release_notes: String,
+    pub published_at: String,
+    pub repo_used: String,
+}
+
+const DEFAULT_REPO: &str = "devbaoo/invora-print-studio";
+const FALLBACK_REPO: &str = "devbaoo/sparkx-preset-drop";
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(concat!("invora-print-studio/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+}
+
+/// Numeric `major.minor.patch` tuple; a leading `v` and any `-pre`/`+build` suffix are ignored.
+fn parse_version(v: &str) -> (u64, u64, u64) {
+    let core = v.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or("");
+    let mut it = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
+
+fn fetch_latest_release(repo: &str) -> Result<serde_json::Value, ureq::Error> {
+    http_agent()
+        .get(&format!("https://api.github.com/repos/{repo}/releases/latest"))
+        .set("Accept", "application/vnd.github+json")
+        .call()?
+        .into_json::<serde_json::Value>()
+        .map_err(ureq::Error::from)
+}
+
+#[tauri::command]
+async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfoDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let primary = repo.unwrap_or_else(|| DEFAULT_REPO.to_string());
+        let (repo_used, release) = match fetch_latest_release(&primary) {
+            Ok(r) => (primary, r),
+            Err(ureq::Error::Status(404, _)) if primary != FALLBACK_REPO => {
+                let r = fetch_latest_release(FALLBACK_REPO)
+                    .map_err(|e| format!("Không kiểm tra được bản cập nhật: {e}"))?;
+                (FALLBACK_REPO.to_string(), r)
+            }
+            Err(e) => return Err(format!("Không kiểm tra được bản cập nhật: {e}")),
+        };
+
+        let str_of = |k: &str| release[k].as_str().unwrap_or_default().to_string();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let latest_version = str_of("tag_name").trim_start_matches(['v', 'V']).to_string();
+
+        let exes: Vec<(&str, &str)> = release["assets"]
+            .as_array()
+            .map(|a| a.iter().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|a| Some((a["name"].as_str()?, a["browser_download_url"].as_str()?)))
+            .filter(|(n, _)| n.to_lowercase().ends_with(".exe"))
+            .collect();
+        let best = exes
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("invora-print-studio.exe"))
+            .or(exes.first());
+
+        Ok(UpdateInfoDto {
+            has_update: parse_version(&latest_version) > parse_version(&current_version),
+            current_version,
+            latest_version,
+            release_url: str_of("html_url"),
+            download_url: best.map(|(_, u)| u.to_string()),
+            asset_name: best.map(|(n, _)| n.to_string()),
+            release_notes: str_of("body"),
+            published_at: str_of("published_at"),
+            repo_used,
+        })
+    })
+    .await
+    .map_err(|e| format!("Update task error: {e}"))?
+}
+
+#[cfg(windows)]
+fn download_update(download_url: &str, dest: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let resp = http_agent()
+        .get(download_url)
+        .call()
+        .map_err(|e| format!("Tải bản cập nhật thất bại: {e}"))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(512 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Tải bản cập nhật thất bại: {e}"))?;
+    if buf.len() < 100 * 1024 || !buf.starts_with(b"MZ") {
+        return Err("File tải về không phải bản cài đặt hợp lệ (.exe).".to_string());
+    }
+    std::fs::write(dest, &buf).map_err(|e| format!("Không ghi được file tạm: {e}"))
+}
+
+const UPDATE_SCRIPT: &str = r#"param([int]$ProcId, [string]$Src, [string]$Dst)
+try { Wait-Process -Id $ProcId -Timeout 60 -ErrorAction SilentlyContinue } catch {}
+for ($i = 0; $i -lt 30; $i++) {
+  try { Move-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop; break }
+  catch { Start-Sleep -Milliseconds 500 }
+}
+Start-Process -FilePath $Dst
+"#;
+
+#[tauri::command]
+async fn apply_update(
+    app: tauri::AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<ActionOutcomeDto, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, download_url, asset_name);
+        Err("Tự động cập nhật chỉ hỗ trợ Windows.".to_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if !download_url.starts_with("https://") || !asset_name.to_lowercase().ends_with(".exe") {
+            return Err("Nguồn cập nhật không hợp lệ.".to_string());
+        }
+        let pid = std::process::id();
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let tmp = std::env::temp_dir();
+        let new_exe = tmp.join(format!("invora_update_{pid}.exe"));
+        let script = tmp.join("invora_apply_update.ps1");
+
+        let (dl_url, dl_path) = (download_url, new_exe.clone());
+        tauri::async_runtime::spawn_blocking(move || download_update(&dl_url, &dl_path))
+            .await
+            .map_err(|e| format!("Update task error: {e}"))??;
+
+        std::fs::write(&script, UPDATE_SCRIPT).map_err(|e| format!("Không ghi được script: {e}"))?;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+            .arg(&script)
+            .args(["-ProcId", &pid.to_string(), "-Src"])
+            .arg(&new_exe)
+            .arg("-Dst")
+            .arg(&exe)
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Không chạy được trình cập nhật: {e}"))?;
+
+        app.exit(0);
+        Ok(ActionOutcomeDto {
+            ok: true,
+            message: "Đang cập nhật và khởi động lại…".to_string(),
+            paths: vec![],
+        })
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Mutex::new(AppState::default()))
+        .invoke_handler(tauri::generate_handler![
+            get_environment,
+            load_model,
+            generate_preset_cmd,
+            export_preset_cmd,
+            install_preset_cmd,
+            split_model_cmd,
+            suggest_cuts_cmd,
+            split_multi_cmd,
+            export_split_cmd,
+            compute_cost_cmd,
+            run_slicer_cmd,
+            save_prices_cmd,
+            reveal_path_cmd,
+            check_for_updates,
+            apply_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Invora Print Studio");
+}

@@ -16,25 +16,46 @@ pub enum Material {
     PlaSilk,
     Petg,
     Tpu,
+    PlaPlus,
+    PetgSilk,
+    PetgMatte,
+    HyperPla,
+    Abs,
+    Asa,
+    PetgCf,
 }
 
 impl Material {
-    pub const ALL: [Material; 6] = [
+    /// Every material, shown as UI chips.
+    pub const ALL: [Material; 13] = [
         Material::EnderPla,
         Material::Pla,
+        Material::PlaPlus,
         Material::PlaMatte,
         Material::PlaSilk,
+        Material::HyperPla,
         Material::Petg,
+        Material::PetgSilk,
+        Material::PetgMatte,
         Material::Tpu,
+        Material::Abs,
+        Material::Asa,
+        Material::PetgCf,
     ];
 
     /// Canonical process material class for Creality Print 7.3 presets.
     pub fn process_class(self) -> &'static str {
         match self {
-            Material::EnderPla | Material::Pla => "PLA",
+            Material::EnderPla | Material::Pla | Material::PlaPlus | Material::HyperPla => "PLA",
             Material::PlaMatte => "PLA-Matte",
             Material::PlaSilk => "PLA-Silk",
-            Material::Petg => "PETG",
+            // shortcut: ABS/ASA reuse PETG speeds/gaps, no enclosure-specific tuning; add a class when needed.
+            Material::Petg
+            | Material::PetgSilk
+            | Material::PetgMatte
+            | Material::PetgCf
+            | Material::Abs
+            | Material::Asa => "PETG",
             Material::Tpu => "TPU",
         }
     }
@@ -47,20 +68,65 @@ impl Material {
             Material::PlaSilk => "PLA-Silk",
             Material::Petg => "PETG",
             Material::Tpu => "TPU",
+            Material::PlaPlus => "PLA+",
+            Material::PetgSilk => "PETG-Silk",
+            Material::PetgMatte => "PETG-Matte",
+            Material::HyperPla => "Hyper-PLA",
+            Material::Abs => "ABS",
+            Material::Asa => "ASA",
+            Material::PetgCf => "PETG-CF",
         }
     }
 
     pub fn density_g_cm3(self) -> f64 {
         match self {
-            Material::EnderPla | Material::Pla => 1.24,
+            Material::EnderPla | Material::Pla | Material::PlaPlus | Material::HyperPla => 1.24,
             Material::PlaMatte => 1.22,
             Material::PlaSilk => 1.24,
-            Material::Petg => 1.27,
+            Material::Petg | Material::PetgSilk | Material::PetgMatte => 1.27,
+            Material::PetgCf => 1.30,
             Material::Tpu => 1.21,
+            Material::Abs => 1.04,
+            Material::Asa => 1.07,
+        }
+    }
+
+    /// Parse a material name case/separator-insensitively (`"pla+"`, `"PETG_CF"`, `"cr-petg"`).
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        let k = s.trim().to_lowercase().replace(['_', ' '], "-");
+        Some(match k.as_str() {
+            "ender-pla" | "enderpla" => Material::EnderPla,
+            "pla" | "cr-pla" => Material::Pla,
+            "pla-matte" | "matte" => Material::PlaMatte,
+            "pla-silk" | "silk" => Material::PlaSilk,
+            "petg" | "cr-petg" => Material::Petg,
+            "tpu" | "cr-tpu" => Material::Tpu,
+            "pla-plus" | "pla+" | "plaplus" => Material::PlaPlus,
+            "petg-silk" | "petgsilk" => Material::PetgSilk,
+            "petg-matte" | "petgmatte" => Material::PetgMatte,
+            "hyper-pla" | "hyperpla" | "hyper" => Material::HyperPla,
+            "abs" => Material::Abs,
+            "asa" => Material::Asa,
+            "petg-cf" | "petgcf" => Material::PetgCf,
+            _ => return None,
+        })
+    }
+
+    pub fn default_price_per_kg_vnd(self) -> f64 {
+        match self {
+            Material::Petg | Material::PetgSilk | Material::PetgMatte => 120_000.0,
+            Material::Pla => 145_000.0,
+            Material::PlaPlus | Material::EnderPla => 165_000.0,
+            Material::PlaMatte => 195_000.0,
+            Material::PlaSilk => 235_000.0,
+            Material::HyperPla => 280_000.0,
+            Material::Tpu => 380_000.0,
+            Material::Abs => 210_000.0,
+            Material::Asa => 310_000.0,
+            Material::PetgCf => 390_000.0,
         }
     }
 }
-
 impl std::fmt::Display for Material {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.display_name())
@@ -267,7 +333,8 @@ pub struct PresetRequest {
     pub infill_density_override: Option<u32>,
     pub custom_overrides: BTreeMap<String, String>,
     pub batch_qty: u32,
-    pub price_per_kg_vnd: f64,
+    /// `None` -> `Material::default_price_per_kg_vnd`.
+    pub price_per_kg_vnd: Option<f64>,
 }
 
 impl Default for PresetRequest {
@@ -297,7 +364,7 @@ impl Default for PresetRequest {
             infill_density_override: None,
             custom_overrides: BTreeMap::new(),
             batch_qty: 1,
-            price_per_kg_vnd: 350_000.0,
+            price_per_kg_vnd: None,
         }
     }
 }
@@ -772,6 +839,52 @@ pub fn estimate_cost(
     }
 }
 
+/// Pick the support style (explicit override, else analyzer recommendation) plus human-readable reasons.
+/// Tall (>= 80 mm) auto `tree-slim` becomes `tree-organic` only when broad overhangs hang over the model
+/// and the mesh has no intricate detail; intricate figurines keep `tree-slim` with tall-stability tuning.
+pub fn resolve_support_style(
+    analysis: Option<&AnalysisReport>,
+    part_height_mm: f64,
+    support_override: SupportModeOverride,
+) -> (String, Vec<String>) {
+    let mut reasons = Vec::new();
+    let mode = if let Some(s) = support_override.as_str() {
+        s.to_string()
+    } else if let Some(a) = analysis {
+        match a.recommendations.support_mode.as_str() {
+            "none" | "off" | "" => "off".to_string(),
+            raw => raw.to_string(),
+        }
+    } else {
+        "off".to_string()
+    };
+    if mode != "tree-slim" || part_height_mm < 80.0 {
+        return (mode, reasons);
+    }
+
+    let auto = support_override == SupportModeOverride::Auto;
+    match analysis {
+        Some(a) if auto => {
+            let intricate = a.triangle_count >= 100_000
+                || a.thin_features.has_thin_teeth_or_fins
+                || a.thin_features.estimated_min_feature_mm <= 3.0;
+            if a.overhangs.overhangs_over_model_mm2 >= 500.0 && !intricate {
+                reasons.push(format!(
+                    "Tall bedslinger part ({part_height_mm:.1} mm >= 80 mm) with broad overhangs over the model: upgraded auto-support from 'tree-slim' to 'tree-organic' for Y-axis trunk stability."
+                ));
+                return ("tree-organic".to_string(), reasons);
+            }
+            reasons.push(format!(
+                "Intricate tall part ({part_height_mm:.1} mm): kept 'tree-slim' to protect fine detail; added tall-support stability (thicker trunks, throttled travel accel, wider brim)."
+            ));
+        }
+        _ => reasons.push(format!(
+            "Bedslinger stability alert: 'tree-slim' on tall part ({part_height_mm:.1} mm) can wobble on Y-axis; consider 'tree-organic' for heavier overhangs."
+        )),
+    }
+    (mode, reasons)
+}
+
 /// Generate a strictly validated SPARKX i7 Creality Print 7.3 Process Preset bundle.
 pub fn generate_process_preset(
     req: &PresetRequest,
@@ -862,18 +975,9 @@ pub fn generate_process_preset(
     .to_string();
 
     // 6. Support mode, build-plate-only, critical-regions-only
-    let mut support_mode = if let Some(s) = req.support_mode.as_str() {
-        s.to_string()
-    } else if let Some(a) = analysis {
-        let raw_sup = a.recommendations.support_mode.as_str();
-        if raw_sup == "none" || raw_sup == "off" || raw_sup.is_empty() {
-            "off".to_string()
-        } else {
-            raw_sup.to_string()
-        }
-    } else {
-        "off".to_string()
-    };
+    let (mut support_mode, support_reasons) =
+        resolve_support_style(analysis, part_height_mm, req.support_mode);
+    warnings.extend(support_reasons.iter().cloned());
 
     if archetype == Archetype::CombThinTeeth
         && req.support_mode == SupportModeOverride::Auto
@@ -884,16 +988,6 @@ pub fn generate_process_preset(
                 .to_string(),
         );
         support_mode = "off".to_string();
-    }
-
-    if req.support_mode == SupportModeOverride::Auto
-        && support_mode == "tree-slim"
-        && part_height_mm >= 80.0
-    {
-        warnings.push(format!(
-            "Tall bedslinger part ({part_height_mm:.1} mm >= 80 mm): upgraded auto-support from 'tree-slim' to 'tree-organic' for Y-axis trunk stability."
-        ));
-        support_mode = "tree-organic".to_string();
     }
 
     let support_on_build_plate_only = if let Some(b) = req.support_on_build_plate_only {
@@ -911,7 +1005,7 @@ pub fn generate_process_preset(
     };
 
     // 7. Brim policy
-    let (brim_type, brim_width) = if let Some(bt) = req.brim_override.as_str() {
+    let (mut brim_type, mut brim_width) = if let Some(bt) = req.brim_override.as_str() {
         let bw = req
             .brim_width_mm
             .unwrap_or(if bt == "outer_only" { 5.0 } else if bt == "no_brim" { 0.0 } else { 4.0 });
@@ -937,6 +1031,17 @@ pub fn generate_process_preset(
     } else {
         ("no_brim".to_string(), req.brim_width_mm.unwrap_or(0.0))
     };
+
+    // Tall tree-slim parts need a wide brim so the narrow trunks don't whip the part off the bed.
+    if support_mode == "tree-slim"
+        && part_height_mm >= 80.0
+        && req.brim_override == BrimOverride::Auto
+    {
+        if brim_type == "no_brim" {
+            brim_type = "outer_only".to_string();
+        }
+        brim_width = brim_width.max(5.0);
+    }
 
     // 8. Safe Ironing Gate
     let iron_flat_top = match req.ironing {
@@ -1107,7 +1212,7 @@ pub fn generate_process_preset(
         "inner wall/outer wall".to_string()
     } else if matches!(
         archetype,
-        Archetype::FunctionalCase | Archetype::StructuralBracket
+        Archetype::FunctionalCase | Archetype::StructuralBracket | Archetype::MechanismClicker
     ) && !has_steep_overhangs
     {
         "outer wall/inner wall".to_string()
@@ -1190,10 +1295,10 @@ pub fn generate_process_preset(
             | Archetype::KeychainFlat
     );
     let (ov1, ov2, ov3, ov4, ov_tot, bridge_spd, int_bridge_spd) = match mat_class {
-        "PLA-Silk" => ("38", "22", "10", "10", "10", "18", "45"),
-        "PETG" => ("38", "22", "10", "10", "10", "18", "40"),
+        "PLA-Silk" => ("38", "22", "10", "10", "10", "22", "45"),
+        "PETG" => ("38", "22", "10", "10", "10", "22", "40"),
         "TPU" => ("28", "18", "10", "10", "10", "16", "30"),
-        _ if is_aesthetic_or_fine || lh_float <= 0.12 => ("35", "20", "10", "10", "10", "18", "45"),
+        _ if is_aesthetic_or_fine || lh_float <= 0.12 => ("35", "20", "10", "10", "10", "22", "45"),
         _ => ("45", "25", "10", "10", "10", "22", "50"),
     };
 
@@ -1215,6 +1320,12 @@ pub fn generate_process_preset(
     // Geometry & Wall Precision
     put("wall_generator", "arachne");
     put("detect_thin_wall", "0");
+    if !support_reasons.is_empty() {
+        put("notes", &support_reasons.join(" "));
+    }
+    if analysis.is_some_and(|a| a.mesh_bloat) {
+        put("resolution", "0.012");
+    }
     put(
         "min_bead_width",
         if matches!(
@@ -1320,6 +1431,10 @@ pub fn generate_process_preset(
     put("overhang_4_4_speed", ov4);
     put("overhang_totally_speed", ov_tot);
     put("bridge_speed", bridge_spd);
+    if is_aesthetic_or_fine {
+        put("bridge_flow", "0.95");
+        put("thick_bridges", "0");
+    }
     put("internal_bridge_speed", int_bridge_spd);
 
     // Bedslinger Height Speed Limit
@@ -1394,14 +1509,18 @@ pub fn generate_process_preset(
 
     // Smart Scarf Seam
     if enable_scarf {
-        put("seam_slope_type", "external");
+        let functional = matches!(
+            archetype,
+            Archetype::FunctionalCase | Archetype::StructuralBracket | Archetype::MechanismClicker
+        );
+        put("seam_slope_type", if functional { "all" } else { "external" });
         put("seam_slope_conditional", "1");
         put("seam_slope_min_length", "15");
         put("seam_slope_steps", "10");
         put("seam_slope_start_height", "15%");
-        put("seam_slope_inner_walls", "0");
+        put("seam_slope_inner_walls", "1");
         put("scarf_angle_threshold", "155");
-        put("scarf_joint_speed", "80%");
+        put("scarf_joint_speed", "50%");
         put("scarf_joint_flow_ratio", "0.98");
         put("scarf_overhang_threshold", "40%");
         put("wipe_before_external_loop", "0");
@@ -1582,12 +1701,6 @@ pub fn generate_process_preset(
             _ => ("tree(auto)", "organic"),
         };
 
-        if sup_style == "tree_slim" && part_height_mm >= 80.0 {
-            warnings.push(format!(
-                "Bedslinger stability alert: 'tree-slim' on tall part ({part_height_mm:.1} mm) can wobble on Y-axis; consider 'tree-organic' for heavier overhangs."
-            ));
-        }
-
         let is_multi_mat_interface = sup_iface != SupportInterfaceMaterial::Same;
         let is_flat_ceiling = matches!(sup_style, "snug" | "tree_hybrid");
         let on_plate_only = if support_on_build_plate_only { "1" } else { "0" };
@@ -1636,7 +1749,7 @@ pub fn generate_process_preset(
         } else {
             "0.40"
         };
-        let b_flow = "0.92";
+        let b_flow = if is_aesthetic_or_fine { "0.95" } else { "0.92" };
 
         let (top_z, bot_z, iface_layers_top, iface_layers_bot, iface_spacing, bot_iface_spacing, iface_spd, iface_pattern) =
             if is_multi_mat_interface {
@@ -1879,8 +1992,11 @@ pub fn generate_process_preset(
         estimated_swaps,
     };
 
-    let cost_estimate = analysis
-        .map(|a| estimate_cost(a, &effective, req.batch_qty, req.price_per_kg_vnd));
+    let price_per_kg_vnd = req
+        .price_per_kg_vnd
+        .unwrap_or_else(|| req.material.default_price_per_kg_vnd());
+    let cost_estimate =
+        analysis.map(|a| estimate_cost(a, &effective, req.batch_qty, price_per_kg_vnd));
 
     Ok(GeneratedPresetBundle {
         preset,
@@ -1902,6 +2018,7 @@ pub fn generate_companion_filament_preset(
     env: &CrealityEnv,
 ) -> CompanionFilamentPreset {
     let printer_label = format!("{printer} {nozzle} nozzle");
+    let mat_class = material.process_class();
 
     let (
         base_prefix,
@@ -1970,9 +2087,94 @@ pub fn generate_companion_filament_preset(
             "245",
             "75",
             "40",
-            "25",
-            "80",
+            "30",
+            "60",
             "90",
+            None,
+        ),
+        Material::PlaPlus => (
+            "CR-PLA",
+            "PLA+ Easy-Peel",
+            "215",
+            "220",
+            "60",
+            "100",
+            "70",
+            "100",
+            "100",
+            None,
+        ),
+        Material::HyperPla => (
+            "CR-PLA",
+            "Hyper-PLA Easy-Peel",
+            "220",
+            "225",
+            "60",
+            "100",
+            "70",
+            "100",
+            "100",
+            None,
+        ),
+        Material::PetgSilk => (
+            "CR-PETG",
+            "PETG-Silk Easy-Peel",
+            "245",
+            "250",
+            "75",
+            "40",
+            "30",
+            "60",
+            "90",
+            Some("10"),
+        ),
+        Material::PetgMatte => (
+            "CR-PETG",
+            "PETG-Matte Easy-Peel",
+            "240",
+            "245",
+            "75",
+            "40",
+            "30",
+            "60",
+            "90",
+            None,
+        ),
+        Material::PetgCf => (
+            "CR-PETG",
+            "PETG-CF Easy-Peel",
+            "250",
+            "255",
+            "75",
+            "40",
+            "30",
+            "60",
+            "90",
+            Some("8"),
+        ),
+        // ABS/ASA want minimal part cooling (warp/delamination), unlike the PETG class they share for process speeds.
+        Material::Abs => (
+            "CR-ABS",
+            "ABS Easy-Peel",
+            "250",
+            "255",
+            "100",
+            "30",
+            "0",
+            "60",
+            "60",
+            None,
+        ),
+        Material::Asa => (
+            "CR-ASA",
+            "ASA Easy-Peel",
+            "255",
+            "260",
+            "100",
+            "30",
+            "0",
+            "60",
+            "60",
             None,
         ),
         Material::Tpu => (
@@ -1997,6 +2199,14 @@ pub fn generate_companion_filament_preset(
 
     let mut preset: Map<String, Value> = Map::new();
     preset.insert("base_id".to_string(), Value::String(base_id.clone()));
+    preset.insert("type".to_string(), Value::String("filament".into()));
+    preset.insert(
+        "compatible_printers".to_string(),
+        Value::Array(vec![Value::String(printer_label.clone())]),
+    );
+    preset.insert("enable_overhang_bridge_fan".to_string(), arr1("1"));
+    preset.insert("slow_down_for_layer_cooling".to_string(), arr1("1"));
+    preset.insert("slow_down_min_speed".to_string(), arr1("10"));
     preset.insert("fan_max_speed".to_string(), arr1(fan_max));
     preset.insert("fan_min_speed".to_string(), arr1(fan_min));
     preset.insert("filament_settings_id".to_string(), arr1(&name));
@@ -2014,7 +2224,10 @@ pub fn generate_companion_filament_preset(
     );
     preset.insert("overhang_fan_speed".to_string(), arr1(overhang_fan));
     preset.insert("overhang_fan_threshold".to_string(), arr1("25%"));
-    preset.insert("slow_down_layer_time".to_string(), arr1("14"));
+    preset.insert(
+        "slow_down_layer_time".to_string(),
+        arr1(if mat_class == "PETG" { "12" } else { "10" }),
+    );
     preset.insert(
         "support_material_interface_fan_speed".to_string(),
         arr1(iface_fan),

@@ -517,11 +517,13 @@ fn parse_vertices_fast(v_block: &[u8]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (vx, vy, vz)
 }
 
+type TriScan = (Vec<(usize, usize, usize)>, usize, usize, bool, HashSet<String>);
+
 /// Fast single-pass triangle parser with uniform strided sampling for ultra-dense meshes.
 fn parse_triangles_fast(
     t_block: &[u8],
-    target_sample: usize,
-) -> (Vec<(usize, usize, usize)>, usize, usize, bool, HashSet<String>) {
+    target_sample: Option<usize>,
+) -> TriScan {
     // Count exact `<triangle` / `:triangle` tags quickly
     let mut exact_tris: usize = 0;
     let len = t_block.len();
@@ -574,10 +576,9 @@ fn parse_triangles_fast(
         }
     }
 
-    let step = if exact_tris > (target_sample * 14 / 10) {
-        (exact_tris / target_sample).max(1)
-    } else {
-        1
+    let step = match target_sample {
+        Some(n) if n > 0 && exact_tris > n.saturating_mul(14) / 10 => (exact_tris / n).max(1),
+        _ => 1,
     };
 
     let mut tris = Vec::with_capacity((exact_tris / step) + 16);
@@ -611,7 +612,7 @@ fn parse_triangles_fast(
             continue;
         }
 
-        let take = seen % step == 0;
+        let take = seen.is_multiple_of(step);
         seen += 1;
         if !take {
             continue;
@@ -636,7 +637,7 @@ fn parse_triangles_fast(
 }
 
 /// Parse a `.model` XML file: extracts meshes with our fast byte parser AND structural skeleton with `quick-xml`.
-fn parse_model_file(raw: &[u8], target_sample: usize) -> Result<ModelFileData, String> {
+fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFileData, String> {
     // 1. Extract raw mesh payloads (<vertices> & <triangles>) per <object id="..."> and strip them for skeleton parsing.
     let mut meshes: HashMap<String, ParsedMesh> = HashMap::new();
     let mut skeleton_bytes: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -792,10 +793,8 @@ fn parse_model_file(raw: &[u8], target_sample: usize) -> Result<ModelFileData, S
                         if let Ok(val) = attr.unescape_value() {
                             if ak == b"unit" {
                                 unit_scale = unit_scale_mm(&val);
-                            } else if ak == b"requiredextensions" {
-                                if val.split_whitespace().any(|t| t == "p") {
-                                    uses_production_ext = true;
-                                }
+                            } else if ak == b"requiredextensions" && val.split_whitespace().any(|t| t == "p") {
+                                uses_production_ext = true;
                             }
                         }
                     }
@@ -1084,7 +1083,10 @@ struct Loaded3mf {
     has_model_settings: bool,
 }
 
-fn load_3mf_instances(path: &Path, target_sample_per_model: usize) -> Result<Loaded3mf, String> {
+fn load_3mf_instances(
+    path: &Path,
+    target_sample_per_model: Option<usize>,
+) -> Result<Loaded3mf, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open 3MF {}: {e}", path.display()))?;
     let reader = BufReader::new(file);
     let mut archive = ZipArchive::new(reader)
@@ -1166,7 +1168,7 @@ fn load_3mf_instances(path: &Path, target_sample_per_model: usize) -> Result<Loa
         model_cache: &mut HashMap<String, ModelFileData>,
         obj_meta: &HashMap<String, ObjectMeta>,
         part_names: &HashMap<String, String>,
-        target_sample: usize,
+        target_sample: Option<usize>,
         uses_production_ext: &mut bool,
         instances: &mut Vec<BodyInstance>,
     ) -> Result<(), String> {
@@ -2203,7 +2205,12 @@ fn build_recommendations(
                 }
             }
             Archetype::FigurineTrophy => {
-                if bbox_z <= 65.0 {
+                // Tall figurines with steep/broad undersides or dense meshes need 0.12 for clean overhangs.
+                let complex = overhangs.true_overhang_65_plus_mm2 > 1000.0
+                    || overhangs.overhangs_over_model_mm2 > 800.0
+                    || triangle_count >= 150_000
+                    || thin_features.needs_small_perimeter_slowdown;
+                if bbox_z <= 65.0 || complex {
                     0.12
                 } else {
                     0.16
@@ -2392,6 +2399,40 @@ fn build_recommendations(
     }
 }
 
+/// One fully-read (unstrided) 3MF body with world-space vertices and outward-facing winding.
+pub struct Raw3mfBody {
+    pub name: String,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Read every printable body of a `.3mf` without triangle sampling.
+pub fn read_3mf_meshes(path: &Path) -> Result<Vec<Raw3mfBody>, String> {
+    let loaded = load_3mf_instances(path, None)?;
+    Ok(loaded
+        .instances
+        .into_iter()
+        .map(|inst| Raw3mfBody {
+            vertices: (0..inst.vx.len())
+                .map(|i| [inst.vx[i] as f32, inst.vy[i] as f32, inst.vz[i] as f32])
+                .collect(),
+            triangles: inst
+                .tris
+                .iter()
+                .map(|&(a, b, c)| {
+                    let (a, b, c) = (a as u32, b as u32, c as u32);
+                    if inst.flip_winding {
+                        [a, c, b]
+                    } else {
+                        [a, b, c]
+                    }
+                })
+                .collect(),
+            name: inst.name,
+        })
+        .collect())
+}
+
 /// Analyze a `.3mf` file and return complete geometry, overhang, thin-feature, color, archetype, and slicing metrics.
 pub fn analyze_3mf(
     path: &Path,
@@ -2404,7 +2445,7 @@ pub fn analyze_3mf(
         return Err(format!("3MF file not found: {}", path.display()));
     }
 
-    let loaded = load_3mf_instances(path, 60_000)?;
+    let loaded = load_3mf_instances(path, Some(60_000))?;
     let instances = loaded.instances;
     if instances.is_empty() {
         return Err(format!(
@@ -2565,7 +2606,7 @@ pub fn analyze_3mf(
                 &mut cell_hits,
             );
 
-            if nz <= -0.7071 {
+            if nz <= -std::f64::consts::FRAC_1_SQRT_2 {
                 if cz_rel <= z_bed_thresh {
                     bed_contact_mm2 += area;
                 } else {
