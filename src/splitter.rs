@@ -1,5 +1,8 @@
 //! Plane splitter: exact triangle/plane clipping with manifold caps (joint geometry comes in a later step).
 
+#[path = "surface.rs"]
+pub(crate) mod surface;
+
 use crate::mesh::{Mesh, PartMesh};
 use glam::{DVec2, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -168,21 +171,35 @@ pub(crate) fn flood(a: &mut Vec<[u32; 3]>, b: &mut Vec<[u32; 3]>, rest: &[[u32; 
             }
         }
     }
-    let mut seen = vec![false; all.len()];
-    let mut stack: Vec<usize> = (na..na + nb).collect();
-    stack.iter().for_each(|&i| seen[i] = true);
-    while let Some(i) = stack.pop() {
-        for k in 0..3 {
-            for &j in adj.get(&key(&all[i], k)).into_iter().flatten() {
-                if !seen[j] {
-                    seen[j] = true;
-                    stack.push(j);
+    let reach = |seeds: Vec<usize>| {
+        let mut seen = vec![false; all.len()];
+        seeds.iter().for_each(|&i| seen[i] = true);
+        let mut stack = seeds;
+        while let Some(i) = stack.pop() {
+            for k in 0..3 {
+                for &j in adj.get(&key(&all[i], k)).into_iter().flatten() {
+                    if !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
                 }
             }
         }
-    }
+        seen
+    };
+    const RING: &str = "Vùng cắt tạo vòng kín với thân — cần cắt thêm đầu còn lại hoặc mở rộng vùng cắt";
+    let mut seen = reach((na..na + nb).collect());
     if seen[..na].iter().any(|&s| s) {
-        return Err("Vùng cắt tạo vòng kín với thân — cần cắt thêm đầu còn lại hoặc mở rộng vùng cắt".into());
+        // The whole +n half-space reaches A through loops outside the region (e.g. the other leg, the torso): seed only from
+        // B triangles on the seam so those loops stay untouched with A. Still a ring if B wraps back to the seam from A.
+        let on_seam = |i: usize| (0..3).any(|k| seam.contains(&key(&all[i], k)));
+        seen = reach((na..na + nb).filter(|&i| on_seam(i)).collect());
+        if (0..na).any(|i| seen[i] && on_seam(i)) {
+            return Err(RING.into());
+        }
+        *a = (0..all.len()).filter(|&i| !seen[i]).map(|i| all[i]).collect();
+        *b = (0..all.len()).filter(|&i| seen[i]).map(|i| all[i]).collect();
+        return Ok(());
     }
     *a = (0..na).chain((na + nb..all.len()).filter(|&i| !seen[i])).map(|i| all[i]).collect();
     *b = (na..na + nb).chain((na + nb..all.len()).filter(|&i| seen[i])).map(|i| all[i]).collect();
@@ -863,6 +880,8 @@ struct ZSlice {
     /// Islands >= 30 % of the largest one (ignores hair tips / robe folds that `islands` still counts).
     major_islands: usize,
     lp: Vec<DVec2>,
+    /// Remaining loops >= 4 % of the largest one (limbs beside the torso, the second leg).
+    others: Vec<(f64, Vec<DVec2>)>,
 }
 
 impl ZSlice {
@@ -914,12 +933,14 @@ fn z_profile(mesh: &Mesh) -> Vec<ZSlice> {
 /// One horizontal section at `z` over the given (crossing) triangles.
 fn z_section<'a>(mesh: &Mesh, tris: impl Iterator<Item = &'a [u32; 3]>, z: f32, f: f32) -> ZSlice {
     let segs = slice_tris(mesh, tris, Vec3::new(0.0, 0.0, z), [Vec3::X, Vec3::Y, Vec3::Z], 0.0);
-    let loops: Vec<(f64, Vec<DVec2>)> = slice_loops(&segs).into_iter().filter(|l| l.len() >= 3).map(|l| (loop_area(&l), l)).collect();
+    let mut loops: Vec<(f64, Vec<DVec2>)> = slice_loops(&segs).into_iter().filter(|l| l.len() >= 3).map(|l| (loop_area(&l), l)).collect();
     let big = loops.iter().map(|l| l.0).fold(0.0, f64::max);
     let islands = loops.iter().filter(|l| l.0 >= 0.02 * big).count();
     let major_islands = loops.iter().filter(|l| l.0 >= 0.30 * big).count();
-    let lp = loops.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|l| l.1).unwrap_or_default();
-    ZSlice { f, z, area: big, islands, major_islands, lp }
+    let top = loops.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(i, _)| i);
+    let lp = top.map(|i| loops.swap_remove(i).1).unwrap_or_default();
+    loops.retain(|l| l.0 >= 0.04 * big);
+    ZSlice { f, z, area: big, islands, major_islands, lp, others: loops }
 }
 
 /// Section at an arbitrary `z` (single pass over the triangles).
@@ -956,6 +977,74 @@ fn neck_base(mesh: &Mesh, z_min: f32, a_min: f64, need: f64) -> Option<ZSlice> {
     (zc < z_min && s.major_islands == 1 && s.ir() >= need).then_some(s)
 }
 
+fn plane_basis(n: Vec3) -> [Vec3; 3] {
+    let u = n.any_orthonormal_vector();
+    [u, n.cross(u), n]
+}
+
+/// Distance from `p` to the outside of loop `lp` (0 when `p` is outside already).
+fn gap_to(p: DVec2, lp: &[DVec2]) -> f64 {
+    (-sd(p, &edges(lp).collect::<Vec<_>>())).max(0.0)
+}
+
+/// Neck lean fitted across the single-island neck slices: (horizontal unit lean direction, angle from +Z in degrees),
+/// or `None` to keep `Vec3::Z` (lateral drift < 2 mm, < 8 deg, < 3 usable slices, or a non-monotonic drift).
+fn neck_lean(mesh: &Mesh, z_min: f32, z_base: f32, a_min: f64) -> Option<(Vec3, f32)> {
+    let (lo, hi) = mesh.bbox()?;
+    let size_z = hi.z - lo.z;
+    let (z0, z1) = (z_base.max(z_min - 8.0), z_min + 6.0);
+    let cs: Vec<(f64, DVec2)> = (0..11)
+        .filter_map(|i| {
+            let z = z0 + (z1 - z0) * i as f32 / 10.0;
+            let s = z_section_at(mesh, z, lo.z, size_z);
+            (s.major_islands == 1 && s.area <= 1.65 * a_min && s.lp.len() >= 3).then(|| (z as f64, loop_centroid(&s.lp)))
+        })
+        .collect();
+    if cs.len() < 3 {
+        return None;
+    }
+    // Least-squares slope of the area-weighted centroid against z.
+    let fit = |c: &[(f64, DVec2)]| {
+        let n = c.len() as f64;
+        let (mz, mc) = (c.iter().map(|c| c.0).sum::<f64>() / n, c.iter().map(|c| c.1).sum::<DVec2>() / n);
+        let szz: f64 = c.iter().map(|c| (c.0 - mz).powi(2)).sum();
+        (szz > 1e-9).then(|| c.iter().map(|c| (c.1 - mc) * (c.0 - mz)).sum::<DVec2>() / szz)
+    };
+    let sl = fit(&cs)?;
+    let drift = sl.length() * (cs[cs.len() - 1].0 - cs[0].0);
+    let ang = (sl.length().atan() as f32).to_degrees();
+    if drift < 2.0 || ang < 8.0 {
+        return None;
+    }
+    let dir = sl.normalize();
+    // A real lean persists once the leading third (base/shoulder step) is dropped; a one-off step does not.
+    let t = &cs[cs.len() / 3..];
+    if fit(t)?.dot(dir) * (t[t.len() - 1].0 - t[0].0) < 1.5 {
+        return None;
+    }
+    let end = ((cs[cs.len() - 1].1 - cs[0].1).dot(dir) / (cs[cs.len() - 1].0 - cs[0].0)).atan() as f32;
+    Some((Vec3::new(dir.x as f32, dir.y as f32, 0.0), ang.max(end.to_degrees()).min(38.0)))
+}
+
+/// Area-weighted centroid of a closed polygon.
+fn loop_centroid(lp: &[DVec2]) -> DVec2 {
+    let (mut a, mut c) = (0.0, DVec2::ZERO);
+    for i in 0..lp.len() {
+        let (p, q) = (lp[i], lp[(i + 1) % lp.len()]);
+        let w = p.perp_dot(q);
+        a += w;
+        c += (p + q) * w;
+    }
+    if a.abs() < 1e-12 { lp.iter().sum::<DVec2>() / lp.len() as f64 } else { c / (3.0 * a) }
+}
+
+/// A tilted neck plane is clean when it cuts one main closed loop (>= 2 % islands only) of ~0.5x..1.9x the neck area.
+fn neck_plane_clean(mesh: &Mesh, o: Vec3, n: Vec3, a_neck: f64) -> bool {
+    let areas: Vec<f64> = slice_loops(&slice(mesh, o, plane_basis(n), 0.0)).iter().filter(|l| l.len() >= 3).map(|l| loop_area(l)).collect();
+    let big = areas.iter().copied().fold(0.0, f64::max);
+    areas.iter().filter(|&&a| a >= 0.02 * big).count() == 1 && (0.5 * a_neck..=1.9 * a_neck).contains(&big)
+}
+
 /// Character/figurine guard: big enough, tall enough, and not a flat plate.
 fn character_sized(size: Vec3) -> bool {
     size.max_element() >= 35.0 && size.z >= 15.0 && size.min_element() >= 8.0
@@ -970,7 +1059,7 @@ struct Pinch {
 
 /// Neck / waist / pedestal pinch of a character-like mesh: a prominent local minimum of the section area whose
 /// largest island still has room for a joint. Neck wins over waist over pedestal.
-fn anatomical_pinch(mesh: &Mesh, p: &SplitParams) -> Option<Pinch> {
+fn anatomical_pinch(mesh: &Mesh, plane_mesh: &Mesh, p: &SplitParams) -> Option<Pinch> {
     let (lo, hi) = mesh.bbox()?;
     if !character_sized(hi - lo) {
         return None;
@@ -1017,7 +1106,33 @@ fn anatomical_pinch(mesh: &Mesh, p: &SplitParams) -> Option<Pinch> {
         1 => "Waist / Eo".to_string(),
         _ => format!("Pedestal Z={:.0}", s.z),
     };
-    Some(Pinch { origin: Vec3::new(c.x as f32, c.y as f32, s.z), normal: Vec3::Z, label, f: prof[k].f })
+    let mut origin = Vec3::new(c.x as f32, c.y as f32, s.z);
+    let mut normal = Vec3::Z;
+    if let Some((lean, ang)) = neck_lean(mesh, prof[k].z, s.z, prof[k].area).filter(|_| rank == 0) {
+        // Tilted neck-into-torso plane: step the tilt down by 5 deg until it cuts one clean neck loop; per angle, nudge
+        // the origin up along the normal (1 mm steps, <= 4 mm, never above the valley) to clear a shoulder/collar flap.
+        let (base, mut a) = (origin, ang);
+        'tilt: while a > 0.5 {
+            let (sn, cs) = a.to_radians().sin_cos();
+            let n = lean * sn + Vec3::Z * cs;
+            for step in 0..=4 {
+                let o = base + n * step as f32;
+                if o.z > prof[k].z + 1e-3 {
+                    break;
+                }
+                if neck_plane_clean(plane_mesh, o, n, s.area) {
+                    (origin, normal) = (o, n);
+                    break 'tilt;
+                }
+            }
+            a -= 5.0;
+        }
+    }
+    // Off-grid nudge: the 0.5 mm neck walk can land exactly on a vertex plane, which leaves non-manifold cut edges.
+    if rank == 0 {
+        origin += normal * 0.037;
+    }
+    Some(Pinch { origin, normal, label, f: prof[k].f })
 }
 
 /// Anatomical pinch if the mesh is a character, else the best of 13 planes across 25–75 % of the pick axis:
@@ -1032,7 +1147,7 @@ fn auto_plane(mesh: &Mesh, p: &SplitParams) -> Result<(Vec3, Vec3), String> {
         welded = c;
         &welded
     };
-    if let Some(pn) = anatomical_pinch(m, p) {
+    if let Some(pn) = anatomical_pinch(m, m, p) {
         return Ok((pn.origin, pn.normal));
     }
     let ax = pick_axis(m, p.build_volume_mm)?;
@@ -1262,6 +1377,8 @@ pub struct MultiSplitPart {
 
 #[derive(Clone, Debug)]
 pub struct MultiSplitResult {
+    /// Part indices in a tested insertion sequence (surface mode only).
+    pub assembly_order: Vec<usize>,
     pub parts: Vec<MultiSplitPart>,
     pub reports: Vec<SplitReport>,
     pub all_watertight: bool,
@@ -1289,6 +1406,8 @@ pub struct ContourCut {
 pub enum MultiCutItem {
     Plane { spec: CutSpec, allow_unjointed: bool },
     Contour(ContourCut),
+    /// Strict, interpolated surface loop with a required mating connector.
+    Seam(crate::SurfaceSeam),
 }
 
 pub fn split_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<SplitResult, String> {
@@ -1340,23 +1459,73 @@ fn rehome_tips(a: &mut Mesh, b: &mut Mesh, origin: Vec3, n: Vec3) {
         if moved.is_empty() {
             continue;
         }
+        let snapshot = (src.clone(), dst.clone());
         let gone: std::collections::HashSet<[u32; 3]> = moved.iter().flatten().copied().collect();
         let off = dst.v.len() as u32;
         dst.v.extend(&src.v);
         dst.t.extend(moved.iter().flatten().map(|t| t.map(|i| i + off)));
         src.t.retain(|t| !gone.contains(t));
+        // Weld only the moved shell's cut-plane vertices onto coincident pre-existing dst seam vertices (never dst
+        // against itself), then cancel the opposite-winding cap triangle pairs that meet face-to-face on the plane.
+        let on_plane = |v: Vec3| (v - origin).dot(n).abs() < 2e-3;
+        let seam: Vec<u32> = (0..off).filter(|&i| on_plane(dst.v[i as usize])).collect();
+        let remap: Vec<u32> = (0..dst.v.len() as u32)
+            .map(|i| {
+                let v = dst.v[i as usize];
+                if i < off || !on_plane(v) {
+                    return i;
+                }
+                seam.iter().copied().find(|&s| dst.v[s as usize].distance(v) <= 1e-4).unwrap_or(i)
+            })
+            .collect();
+        for t in dst.t.iter_mut() {
+            *t = t.map(|i| remap[i as usize]);
+        }
+        dst.t.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        let mut groups: std::collections::HashMap<[u32; 3], [Vec<usize>; 2]> = std::collections::HashMap::new();
+        for (k, t) in dst.t.iter().enumerate() {
+            if !t.iter().all(|&i| on_plane(dst.v[i as usize])) {
+                continue;
+            }
+            let mut s = *t;
+            s.sort_unstable();
+            // even rotation of the sorted triplet <=> same orientation as the canonical order
+            let even = *t == s || *t == [s[1], s[2], s[0]] || *t == [s[2], s[0], s[1]];
+            groups.entry(s).or_default()[even as usize].push(k);
+        }
+        let mut drop = std::collections::HashSet::new();
+        for [odd, even] in groups.values() {
+            for (&p, &q) in odd.iter().zip(even.iter()) {
+                drop.insert(p);
+                drop.insert(q);
+            }
+        }
+        if !drop.is_empty() {
+            let mut k = 0;
+            dst.t.retain(|_| {
+                k += 1;
+                !drop.contains(&(k - 1))
+            });
+        }
         compact(src);
         compact(dst);
+        if !dst.is_watertight() || !src.is_watertight() {
+            (*src, *dst) = snapshot;
+        }
     }
 }
 
 pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate: bool, build_volume_mm: [f32; 3]) -> Result<MultiSplitResult, String> {
+    if items.iter().any(|item| matches!(item, MultiCutItem::Seam(_))) {
+        return surface::split_seams(parts, items, arrange_plate, build_volume_mm);
+    }
     let mut cur: Vec<Frag> = parts.iter().enumerate().map(|(i, p)| Frag { part: MultiSplitPart { part: p.clone(), explode_dir: Vec3::ZERO }, caps: vec![], src: i }).collect();
     let (mut reports, mut warnings) = (Vec::new(), Vec::new());
     for item in items {
         let (c, allow_unjointed, contour) = match item {
             MultiCutItem::Plane { spec, allow_unjointed } => (spec, *allow_unjointed, None),
             MultiCutItem::Contour(cc) => (&cc.spec, false, Some(cc)),
+            MultiCutItem::Seam(_) => unreachable!("surface batch dispatched above"),
         };
         let Some(n) = c.normal.try_normalize() else {
             warnings.push(format!("{}: zero normal", c.label));
@@ -1536,10 +1705,10 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
         }
     }
     let all_watertight = reports.iter().all(|r| r.watertight_a && r.watertight_b) && out.iter().all(|p| p.part.mesh.is_watertight());
-    Ok(MultiSplitResult { parts: out, reports, all_watertight, warnings })
+    Ok(MultiSplitResult { parts: out, reports, all_watertight, warnings, assembly_order: Vec::new() })
 }
 
-/// Propose 1-4 joint cuts: Z-bottlenecks (neck/waist), lateral limb roots, else the roomiest mid-height slice.
+/// Propose 1-6 joint cuts (neck, arms, legs, pedestal/waist, in that priority): angled neck, lateral/hanging limbs, else the roomiest mid-height slice.
 pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
     let mut m = Mesh { v: vec![], t: vec![] };
     for p in parts {
@@ -1562,18 +1731,204 @@ pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
         chamfer: d.chamfer,
         min_wall: d.min_wall,
     };
-    let basis = |n: Vec3| {
-        let u = n.any_orthonormal_vector();
-        [u, n.cross(u), n]
-    };
     let chara = character_sized(size);
-    let mut out: Vec<CutSpec> = Vec::new();
+    let need = 1.5 + d.min_wall + d.radial_clear + d.chamfer + 1.5;
+    let wall = d.min_wall as f64;
     let mut picked: Vec<f32> = Vec::new();
     // One bucketed pass over the triangles; only slices in 15–85 % of the height are candidates.
     let zs: Vec<ZSlice> = if chara { z_profile(&m) } else { vec![] };
-    if let Some(pn) = anatomical_pinch(&m, &d) {
+    let proxy = if m.t.len() > 200_000 { m.decimate_for_preview(60_000) } else { m.clone() };
+    let pinch = anatomical_pinch(&m, &m, &d);
+    let z_neck = pinch.as_ref().filter(|p| p.label.starts_with("Neck")).map(|p| p.origin.z);
+    // Limb cuts are validated on the mesh (or a decimated proxy of huge ones) so they can't chop torso/head.
+    let proxy_vol = proxy.volume_mm3();
+    let limb_ok = |o: Vec3, n: Vec3, r: f32| match cut(&proxy, o, n, None, Some((o, r))) {
+        Ok((a, b, ..)) => a.volume_mm3().min(b.volume_mm3()) < 0.35 * proxy_vol,
+        // Decimated shells of big multi-part models are not manifold: fall back to the volume (<5 % of the model; divergence theorem about
+        // `o`, so the missing planar cap adds 0) of the triangles inside the sphere, on each side of the plane.
+        Err(_) if proxy.t.len() <= 200_000 && m.t.len() <= 200_000 => false,
+        Err(_) => {
+            let mut vol = [0.0f64; 2];
+            for t in &proxy.t {
+                let [a, b, c] = t.map(|i| proxy.v[i as usize]);
+                let ctr = (a + b + c) / 3.0;
+                if ctr.distance(o) <= r {
+                    vol[((ctr - o).dot(n) > 0.0) as usize] += ((b - a).cross(c - a).dot(ctr - o) / 6.0) as f64;
+                }
+            }
+            vol[0].abs().max(vol[1].abs()) < 0.05 * proxy_vol
+        }
+    };
+    let eq_r = |area: f64| (area / std::f64::consts::PI).sqrt();
+    // Limb axis from the centre shift between the slice below and above, pointing down/outward (<= 40 deg off -Z).
+    let limb_axis = |lo_c: Option<DVec2>, hi_c: Option<DVec2>, dz: f32| {
+        match (lo_c, hi_c) {
+            (Some(a), Some(b)) => Some(Vec3::new((a.x - b.x) as f32, (a.y - b.y) as f32, -dz).normalize_or_zero()).filter(|n| n.z < -0.766),
+            _ => None,
+        }
+        .unwrap_or(-Vec3::Z)
+    };
+    let (mut arms, mut legs): (Vec<CutSpec>, Vec<CutSpec>) = (vec![], vec![]);
+
+    // T-pose / protruding arms along either lateral axis (X or Y): keep the axis that yields more cuts.
+    for axis in [0usize, 1].into_iter().filter(|_| chara) {
+        let found: Vec<CutSpec> = [-1.0f32, 1.0]
+            .into_iter()
+            .filter_map(|sign| {
+                let n = Vec3::AXES[axis] * sign;
+                let o = c + n * (0.28 * size[axis]);
+                let b = plane_basis(n);
+                let segs = slice(&m, o, b, 0.0);
+                let (area, l, h) = largest_island(&segs)?;
+                let (ext, mid) = (h - l, (l + h) / 2.0);
+                let center = o + b[0] * mid.x as f32 + b[1] * mid.y as f32;
+                let zf = (center.z - lo.z) / size.z;
+                let compact = ext.max_element() <= 2.5 * ext.min_element() && ext.max_element() as f32 <= 0.38 * size.z;
+                if !(compact && (0.45..=0.85).contains(&zf) && area > 0.0 && pole(&segs, l, h).1 >= need as f64) {
+                    return None;
+                }
+                let r = (0.5 * ext.length() as f32 + 2.0).max((eq_r(area) + wall) as f32);
+                limb_ok(center, n, r).then(|| mk(format!("{} shoulder", if sign < 0.0 { ["Left", "Back"][axis] } else { ["Right", "Front"][axis] }), center, n, Some(r)))
+            })
+            .collect();
+        if found.len() > arms.len() {
+            arms = found;
+        }
+    }
+
+    // Hanging / bent arms beside the torso, strictly below the neck: >= 3 consecutive slices with a compact lateral island.
+    struct Cand {
+        axis: usize,
+        sign: f64,
+        c: DVec2,
+        ext: DVec2,
+        ir: f64,
+        area: f64,
+    }
+    let mut bilateral = [0usize; 2];
+    if let Some(zn) = z_neck.filter(|_| chara) {
+        let cands: Vec<Vec<Cand>> = zs
+            .iter()
+            .map(|s| {
+                if !(0.38..=0.65).contains(&s.f) || s.z >= zn - 8.0 || s.lp.len() < 3 {
+                    return vec![];
+                }
+                let (tl, th) = loop_bbox(&s.lp);
+                let tc = (tl + th) * 0.5;
+                s.others
+                    .iter()
+                    .filter(|(a, _)| *a <= 0.45 * s.area)
+                    .filter_map(|(area, lp)| {
+                        let (l, h) = loop_bbox(lp);
+                        let (e, off) = (h - l, (l + h) * 0.5 - tc);
+                        let (axis, v) = if off.x.abs() >= off.y.abs() { (0, off.x) } else { (1, off.y) };
+                        let ir = pole(&edges(lp).collect::<Vec<_>>(), l, h).1;
+                        (e.max_element() <= 2.5 * e.min_element() && ir >= need as f64).then(|| Cand { axis, sign: v.signum(), c: (l + h) * 0.5, ext: e, ir, area: *area })
+                    })
+                    .collect()
+            })
+            .collect();
+        for (axis, sign) in [(0usize, -1.0f64), (0, 1.0), (1, -1.0), (1, 1.0)] {
+            let per: Vec<Option<&Cand>> = cands.iter().map(|v| v.iter().filter(|k| k.axis == axis && k.sign == sign).max_by(|a, b| a.ir.total_cmp(&b.ir))).collect();
+            let (mut run, mut best): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+            for (i, p) in per.iter().enumerate() {
+                if p.is_some() {
+                    run.push(i);
+                } else {
+                    run.clear();
+                }
+                if run.len() > best.len() {
+                    best = run.clone();
+                }
+            }
+            if best.len() < 3 {
+                continue;
+            }
+            bilateral[axis] += 1;
+            // strict acceptance: r_max = dist_to_torso - 1.5 must hold r_eq + wall (never shrink the radius below it)
+            let pick = best
+                .iter()
+                .filter_map(|&i| per[i].map(|k| (i, k)))
+                .filter(|(i, k)| *i > 0 && *i + 1 < zs.len() && (0.45..=0.60).contains(&zs[*i].f) && gap_to(k.c, &zs[*i].lp) - 1.5 >= eq_r(k.area) + wall)
+                .max_by(|a, b| a.1.ir.total_cmp(&b.1.ir));
+            let Some((i, k)) = pick else { continue };
+            let r_max = (gap_to(k.c, &zs[i].lp) - 1.5) as f32;
+            let r = (0.5 * k.ext.length() as f32 + 2.5).min(r_max).max((eq_r(k.area) + wall) as f32);
+            let o = Vec3::new(k.c.x as f32, k.c.y as f32, zs[i].z);
+            let nb = |j: usize| per[j].map(|k| k.c);
+            let n = limb_axis(nb(i - 1), nb(i + 1), zs[i + 1].z - zs[i - 1].z);
+            if limb_ok(o, n, r) {
+                arms.push(mk(format!("Arm {}{}", if sign < 0.0 { "-" } else { "+" }, ["X", "Y"][axis]), o, n, Some(r)));
+            }
+        }
+    }
+    let hanging_bilateral = bilateral.contains(&2);
+
+    // Legs: two separate leg loops in the lower body; pinch (knee/calf) if it fits, else the thigh closest to f = 0.30.
+    let pair = |i: usize| -> Option<[(f64, &Vec<DVec2>); 2]> {
+        let s = &zs[i];
+        let o = s.others.iter().filter(|o| o.0 >= 0.30 * s.area).max_by(|a, b| a.0.total_cmp(&b.0))?;
+        (s.major_islands == 2).then_some([(s.area, &s.lp), (o.0, &o.1)])
+    };
+    let area2 = |i: usize| pair(i).map(|p| p[0].0 + p[1].0);
+    let leg_fits = |p: &[(f64, &Vec<DVec2>); 2]| {
+        (0..2).all(|k| {
+            let (a, lp) = p[k];
+            let (l, h) = loop_bbox(lp);
+            // r_max = dist_to_other_leg - 1.5 must hold r_eq + wall
+            gap_to((l + h) * 0.5, p[1 - k].1) - 1.5 >= eq_r(a) + wall && pole(&edges(lp).collect::<Vec<_>>(), l, h).1 >= need as f64
+        })
+    };
+    let leg_slices: Vec<(usize, f64)> = (1..zs.len().saturating_sub(1))
+        .filter(|&i| (0.10..=0.42).contains(&zs[i].f) && area2(i - 1).is_some() && area2(i + 1).is_some())
+        .filter_map(|i| pair(i).filter(|p| leg_fits(p)).map(|p| (i, p[0].0 + p[1].0)))
+        .collect();
+    let pinch_leg = leg_slices
+        .iter()
+        .filter(|&&(i, a)| {
+            let w = (i.saturating_sub(3)..=(i + 3).min(zs.len() - 1)).filter_map(area2).fold(0.0, f64::max);
+            a <= 0.9 * w && [i - 1, i + 1].iter().all(|&j| area2(j).is_some_and(|b| a <= b))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let thigh = leg_slices.iter().min_by(|a, b| (zs[a.0].f - 0.30).abs().total_cmp(&(zs[b.0].f - 0.30).abs()));
+    if let Some(&(i, _)) = pinch_leg.or(thigh) {
+        if let Some(p) = pair(i) {
+            for k in 0..2 {
+                let (a, lp) = p[k];
+                let (l, h) = loop_bbox(lp);
+                let (cn, ext) = ((l + h) * 0.5, h - l);
+                let r_max = (gap_to(cn, p[1 - k].1) - 1.5) as f32;
+                let r = (0.5 * ext.length() as f32 + 2.5).min(r_max).max((eq_r(a) + wall) as f32);
+                // same leg in the neighbouring slices = the nearest loop centre
+                let near = |j: usize| {
+                    pair(j).and_then(|q| {
+                        q.iter()
+                            .map(|x| {
+                                let (l, h) = loop_bbox(x.1);
+                                (l + h) * 0.5
+                            })
+                            .min_by(|u, v| u.distance(cn).total_cmp(&v.distance(cn)))
+                    })
+                };
+                let o = Vec3::new(cn.x as f32, cn.y as f32, zs[i].z);
+                let n = limb_axis(near(i - 1), near(i + 1), zs[i + 1].z - zs[i - 1].z);
+                if limb_ok(o, n, r) {
+                    legs.push(mk(format!("Leg {}", k + 1), o, n, Some(r)));
+                }
+            }
+        }
+    }
+
+    // Neck first, then arms, legs and the unbounded pedestal/waist planes (deterministic priority before the cap).
+    let mut out: Vec<CutSpec> = Vec::new();
+    let mut rest: Vec<CutSpec> = Vec::new();
+    if let Some(pn) = pinch {
         picked.push(pn.f);
-        out.push(mk(pn.label, pn.origin, pn.normal, None));
+        if z_neck.is_some() {
+            out.push(mk(pn.label, pn.origin, pn.normal, None));
+        } else if !(hanging_bilateral && pn.f >= 0.35) {
+            rest.push(mk(pn.label, pn.origin, pn.normal, None));
+        }
     }
     // Prominence is measured on the full (unfiltered) profile; candidates sit in 15-85 % of the height and, with
     // both neighbours, must be a single island (a multi-island cut leaves loose bits).
@@ -1590,31 +1945,15 @@ pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
         // nearest qualifying slot: the dip itself, else a direct neighbour
         let Some(k) = [i, i - 1, i + 1].into_iter().find(|&k| (0.15..=0.85).contains(&zs[k].f) && single(k) && zs[k].ir() >= 5.0) else { continue };
         let (f, c2) = (zs[k].f, zs[k].bbox_mid());
-        if picked.len() < 2 && picked.iter().all(|p| (p - f).abs() >= 0.15) {
+        // Waist guard: bilateral hanging arms -> no unbounded mid-torso plane (f >= 0.35) through the forearms.
+        if picked.len() < 2 && picked.iter().all(|p| (p - f).abs() >= 0.15) && !(hanging_bilateral && f >= 0.35) {
             picked.push(f);
-            out.push(mk(format!("Neck/waist Z={:.0}", zs[k].z), Vec3::new(c2.x as f32, c2.y as f32, zs[k].z), -Vec3::Z, None));
+            rest.push(mk(format!("Neck/waist Z={:.0}", zs[k].z), Vec3::new(c2.x as f32, c2.y as f32, zs[k].z), -Vec3::Z, None));
         }
     }
-    // Lateral cuts are validated on the mesh (or a decimated proxy of huge ones) so they can't chop torso/head.
-    let proxy = if m.t.len() > 200_000 { m.decimate_for_preview(60_000) } else { m.clone() };
-    for sign in [-1.0f32, 1.0].into_iter().filter(|_| chara) {
-        let n = Vec3::X * sign;
-        let o = Vec3::new(c.x + sign * 0.28 * size.x, c.y, c.z);
-        let b = basis(n);
-        let Some((area, l, h)) = largest_island(&slice(&m, o, b, 0.0)) else { continue };
-        let (ext, mid) = (h - l, (l + h) / 2.0);
-        let center = o + b[0] * mid.x as f32 + b[1] * mid.y as f32;
-        let zf = (center.z - lo.z) / size.z;
-        let segs = slice(&m, o, b, 0.0);
-        let compact = ext.max_element() <= 2.5 * ext.min_element() && ext.max_element() as f32 <= 0.38 * size.z;
-        let need = 1.5 + d.min_wall + d.radial_clear + d.chamfer + 1.5;
-        if compact && (0.45..=0.85).contains(&zf) && area > 0.0 && pole(&segs, l, h).1 >= need as f64 {
-            let r = 0.5 * ext.length() as f32 + 2.0;
-            if cut(&proxy, center, n, None, Some((center, r))).is_ok() {
-                out.push(mk(format!("{} shoulder", if sign < 0.0 { "Left" } else { "Right" }), center, n, Some(r)));
-            }
-        }
-    }
+    out.extend(arms);
+    out.extend(legs);
+    out.extend(rest);
     if out.is_empty() {
         // Not a character (or no pinch): the geometric plane on the overflowing/longest axis, else mid-height.
         let sp = SplitParams::default();
@@ -1626,7 +1965,7 @@ pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
             Err(_) => out.push(mk(format!("Auto Z={:.0}", c.z), c, Vec3::Z, None)),
         }
     }
-    out.truncate(4);
+    out.truncate(6);
     out.iter_mut().enumerate().for_each(|(i, s)| s.id = i);
     out
 }
@@ -1665,14 +2004,96 @@ fn eigen_sym3(m: [[f64; 3]; 3]) -> ([f64; 3], [Vec3; 3]) {
 /// Turn a brush stroke painted on the model (surface points `pts` + surface normals `nrm`, seen along `view_dir`)
 /// into a local cut: a ring around a limb/neck cuts across it, a line across a joint cuts through the line and the view.
 pub fn cut_from_stroke(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir: Vec3) -> Result<CutSpec, String> {
+    stroke_cut(parts, pts, nrm, view_dir).map(|(s, _)| s)
+}
+
+/// Parts-based stroke classifier: `(spec, is_closed_contour)`.
+pub fn cut_from_stroke_classified_parts(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir: Vec3) -> Result<(CutSpec, bool), String> {
+    stroke_cut(parts, pts, nrm, view_dir)
+}
+
+/// Centroid, ascending covariance eigenvalues and eigenvectors of a stroke.
+fn stroke_pca(pts: &[Vec3]) -> (Vec3, [f64; 3], [Vec3; 3]) {
+    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in pts {
+        let d = (*p - c).as_dvec3().to_array();
+        for (i, row) in cov.iter_mut().enumerate() {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x += d[i] * d[j] / pts.len() as f64;
+            }
+        }
+    }
+    let (ev, vec) = eigen_sym3(cov);
+    (c, ev, vec)
+}
+
+/// Like [`cut_from_stroke`] without surface normals / view direction: also returns `closed_contour` (`true` = closed
+/// surface patch, `false` = planar ring around a limb or an open line). Dense strokes (> 150 pts) are simplified to ~1 mm
+/// spacing before fitting; `radius_mm` is the minimum region radius.
+pub fn cut_from_stroke_classified(mesh: &Mesh, pts: &[Vec3], radius_mm: f32) -> Result<(CutSpec, bool), String> {
+    let min_gap = if pts.len() > 150 { 1.0 } else { 0.1 };
+    let mut fp: Vec<Vec3> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if p.is_finite() && fp.last().is_none_or(|l| l.distance(p) >= min_gap) {
+            fp.push(p);
+        }
+    }
+    if fp.len() < 3 {
+        return Err("Nét vẽ quá ngắn (cần ít nhất 3 điểm).".into());
+    }
+    let (lo, hi) = mesh.bbox().ok_or("Chưa có mô hình để cắt.")?;
+    let (c, ev, vec) = stroke_pca(&fp);
+    if ev[2] < 1e-6 {
+        return Err("Nét vẽ quá ngắn.".into());
+    }
+    let (ctr, nr) = ((lo + hi) / 2.0, vec[0]);
+    let perim: f32 = fp.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let closed = ev[1] / ev[2] > 0.12 && fp[0].distance(fp[fp.len() - 1]) < 0.45 * perim;
+    let rr = fp.iter().map(|p| p.distance(c)).sum::<f32>() / fp.len() as f32;
+    // A ring around a limb has material at its centre; a patch lies on the surface (centre outside / on the skin).
+    let ring = closed && sd(DVec2::ZERO, &slice(mesh, c, plane_basis(nr), 0.0)) >= 0.4 * rr as f64;
+    let patch = closed && !ring;
+    let radial = Vec3::new(c.x - ctr.x, c.y - ctr.y, 0.0);
+    let mut normal = if closed {
+        nr
+    } else {
+        let r = if radial.length_squared() > 1e-4 { radial } else { c - ctr };
+        vec[2].cross(r).try_normalize().unwrap_or(nr)
+    };
+    if normal.dot(c - ctr) < 0.0 {
+        normal = -normal;
+    }
+    let radius = fp.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max) + 3.0;
+    let d = SplitParams::default();
+    let spec = CutSpec {
+        id: 0,
+        label: "Stroke".into(),
+        origin: c,
+        normal,
+        radius_mm: Some(radius.max(radius_mm).max(6.0)),
+        joint: d.joint,
+        radial_clear: d.radial_clear,
+        axial_clear: d.axial_clear,
+        chamfer: d.chamfer,
+        min_wall: d.min_wall,
+    };
+    Ok((spec, patch))
+}
+
+/// Normal-aware stroke classifier behind [`cut_from_stroke`]: `is_closed_contour` is set for a closed surface patch / off-plane
+/// loop (ends within 15 mm, >= 4 points, and either a clean closed loop, a small loop, or plane error > 6 mm).
+fn stroke_cut(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir: Vec3) -> Result<(CutSpec, bool), String> {
     let keep_n = nrm.len() == pts.len();
+    // Dense strokes (> 150 points) are decimated to ~1 mm spacing before plane/centroid fitting.
+    let min_gap = if pts.len() > 150 { 1.0 } else { 0.1 };
     let (mut fp, mut fnrm): (Vec<Vec3>, Vec<Vec3>) = (Vec::with_capacity(pts.len()), Vec::new());
     for (i, &p) in pts.iter().enumerate() {
-        if !p.is_finite() || fp.last().is_some_and(|l| l.distance(p) < 0.1) {
+        if !p.is_finite() || fp.last().is_some_and(|l| l.distance(p) < min_gap) {
             continue;
         }
         fp.push(p);
-        if keep_n {
+        if keep_n && nrm[i].is_finite() {
             fnrm.push(nrm[i]);
         }
     }
@@ -1685,22 +2106,22 @@ pub fn cut_from_stroke(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir:
         .filter_map(|p| p.mesh.bbox())
         .reduce(|(l, h), (l2, h2)| (l.min(l2), h.max(h2)))
         .ok_or("Chưa có mô hình để cắt.")?;
-    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
-    let mut cov = [[0.0f64; 3]; 3];
-    for p in pts {
-        let d = (*p - c).as_dvec3().to_array();
-        for (i, row) in cov.iter_mut().enumerate() {
-            for (j, x) in row.iter_mut().enumerate() {
-                *x += d[i] * d[j] / pts.len() as f64;
-            }
-        }
-    }
-    let (ev, vec) = eigen_sym3(cov);
+    let (c, ev, vec) = stroke_pca(pts);
     if ev[2] < 1e-6 {
         return Err("Nét vẽ quá ngắn.".into());
     }
     let nr = vec[0];
-    let mean_dot = if nrm.is_empty() { 1.0 } else { nrm.iter().map(|n| n.dot(nr).abs()).sum::<f32>() / nrm.len() as f32 };
+    let mean_dot = if nrm.is_empty() {
+        // No usable normals: a closed stroke whose plane has material at its centre is a ring around a limb, not a surface patch.
+        let perim: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let rr = pts.iter().map(|p| p.distance(c)).sum::<f32>() / pts.len() as f32;
+        let closed = ev[1] / ev[2] > 0.12 && pts[0].distance(pts[pts.len() - 1]) < 0.45 * perim;
+        let inside = closed
+            && parts.iter().any(|p| sd(DVec2::ZERO, &slice(&p.mesh, c, plane_basis(nr), 0.0)) >= 0.4 * rr as f64);
+        if inside { 0.0 } else { 1.0 }
+    } else {
+        nrm.iter().map(|n| n.dot(nr).abs()).sum::<f32>() / nrm.len() as f32
+    };
     let ring = mean_dot < 0.45 && ev[1] / ev[2] > 0.15;
     let mut normal = if ring {
         nr
@@ -1721,8 +2142,12 @@ pub fn cut_from_stroke(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir:
         return Err("Nét vẽ không xác định được mặt phẳng cắt.".into());
     }
     let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max) + 3.0;
+    let is_closed = !ring
+        && pts.len() >= 4
+        && pts.first().zip(pts.last()).is_some_and(|(a, b)| a.distance(*b) <= 15.0)
+        && (closed_loop || (mean_dot >= 0.45 && ev[1] / ev[2].max(1e-9) > 0.12));
     let d = SplitParams::default();
-    Ok(CutSpec {
+    let spec = CutSpec {
         id: 0,
         label: "Stroke".into(),
         origin: c,
@@ -1733,7 +2158,8 @@ pub fn cut_from_stroke(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir:
         axial_clear: d.axial_clear,
         chamfer: d.chamfer,
         min_wall: d.min_wall,
-    })
+    };
+    Ok((spec, is_closed))
 }
 
 #[cfg(test)]
@@ -1750,6 +2176,35 @@ mod tests {
             [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
         ];
         Mesh { v, t: t.to_vec() }
+    }
+
+    #[test]
+    fn rehome_tips_weld_keeps_watertight_and_zero_dup_seam_verts() {
+        // a: big lower box plus a small tip shell whose top cap (z=0) is the exact [2,4]^2 rectangle that b's bottom
+        // face has a hole for (the rectangle's two triangles are present in b with opposite winding).
+        let mut a = boxm(Vec3::new(0.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 0.0));
+        let tip = boxm(Vec3::new(2.0, 2.0, -1.0), Vec3::new(4.0, 4.0, 0.0));
+        let off = a.v.len() as u32;
+        a.v.extend(&tip.v);
+        a.t.extend(tip.t.iter().map(|t| t.map(|i| i + off)));
+        // b: upper box whose bottom face (verts 0..3) is rebuilt as a downward-facing annulus + rectangle patch.
+        let mut b = boxm(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0));
+        b.t.drain(0..2);
+        b.v.extend([Vec3::new(2.0, 2.0, 0.0), Vec3::new(4.0, 2.0, 0.0), Vec3::new(2.0, 4.0, 0.0), Vec3::new(4.0, 4.0, 0.0)]);
+        for [p, q, r, s] in [[0, 1, 9, 8], [1, 3, 11, 9], [3, 2, 10, 11], [2, 0, 8, 10]] {
+            b.t.extend([[p, r, q], [p, s, r]]);
+        }
+        b.t.extend([[8, 11, 9], [8, 10, 11]]);
+        assert!(a.is_watertight() && b.is_watertight());
+        rehome_tips(&mut a, &mut b, Vec3::ZERO, Vec3::Z);
+        assert!(a.is_watertight() && b.is_watertight());
+        assert_eq!((shells(&a).len(), shells(&b).len()), (1, 1));
+        for m in [&a, &b] {
+            let plane: Vec<Vec3> = m.v.iter().copied().filter(|v| v.z.abs() < 2e-3).collect();
+            for (i, p) in plane.iter().enumerate() {
+                assert!(plane[i + 1..].iter().all(|q| p.distance(*q) > 1e-4), "duplicate seam vertex at {p:?}");
+            }
+        }
     }
 
     /// Hollow square tube: outer 30x30x40 with a 14x14 through-hole (one ring prism, no internal faces).
@@ -1774,18 +2229,14 @@ mod tests {
         Mesh { v, t }
     }
 
-    /// T-pose humanoid as one voxel-surface manifold (2 mm cells, boxes unioned).
-    fn humanoid() -> PartMesh {
-        let bx = |l: [f32; 3], h: [f32; 3]| (l, h);
-        let boxes = [
-            bx([-20.0, -10.0, 60.0], [20.0, 10.0, 110.0]),  // torso
-            bx([-8.0, -8.0, 110.0], [8.0, 8.0, 120.0]),     // neck
-            bx([-12.0, -12.0, 120.0], [12.0, 12.0, 160.0]), // head
-            bx([-60.0, -8.0, 92.0], [-20.0, 8.0, 108.0]),   // left arm
-            bx([20.0, -8.0, 92.0], [60.0, 8.0, 108.0]),     // right arm
-            bx([-16.0, -8.0, 0.0], [-2.0, 8.0, 60.0]),      // left leg
-            bx([2.0, -8.0, 0.0], [16.0, 8.0, 60.0]),        // right leg
-        ];
+    /// Union of axis-aligned boxes (even mm coordinates) as one voxel-surface manifold (2 mm cells).
+    fn voxel_mesh(boxes: &[([f32; 3], [f32; 3])]) -> Mesh {
+        let cells = |a: usize| {
+            let lo = boxes.iter().map(|b| b.0[a]).fold(f32::MAX, f32::min);
+            let hi = boxes.iter().map(|b| b.1[a]).fold(f32::MIN, f32::max);
+            ((lo / 2.0).floor() as i32 - 1)..((hi / 2.0).ceil() as i32 + 1)
+        };
+        let (rx, ry, rz) = (cells(0), cells(1), cells(2));
         let solid = |i: [i32; 3]| {
             let c = i.map(|k| 2.0 * k as f32 + 1.0);
             boxes.iter().any(|(l, h)| (0..3).all(|a| c[a] > l[a] && c[a] < h[a]))
@@ -1795,9 +2246,9 @@ mod tests {
             m.v.push(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) * 2.0);
             m.v.len() as u32 - 1
         });
-        for x in -31..31 {
-            for y in -7..7 {
-                for z in 0..80 {
+        for x in rx {
+            for y in ry.clone() {
+                for z in rz.clone() {
                     if !solid([x, y, z]) {
                         continue;
                     }
@@ -1825,7 +2276,22 @@ mod tests {
             }
         }
         assert!(m.is_watertight());
-        PartMesh { name: "humanoid".into(), mesh: m }
+        m
+    }
+
+    /// T-pose humanoid as one voxel-surface manifold.
+    fn humanoid() -> PartMesh {
+        let bx = |l: [f32; 3], h: [f32; 3]| (l, h);
+        let boxes = [
+            bx([-20.0, -10.0, 60.0], [20.0, 10.0, 110.0]),  // torso
+            bx([-8.0, -8.0, 110.0], [8.0, 8.0, 120.0]),     // neck
+            bx([-12.0, -12.0, 120.0], [12.0, 12.0, 160.0]), // head
+            bx([-60.0, -8.0, 92.0], [-20.0, 8.0, 108.0]),   // left arm
+            bx([20.0, -8.0, 92.0], [60.0, 8.0, 108.0]),     // right arm
+            bx([-16.0, -8.0, 0.0], [-2.0, 8.0, 60.0]),      // left leg
+            bx([2.0, -8.0, 0.0], [16.0, 8.0, 60.0]),        // right leg
+        ];
+        PartMesh { name: "humanoid".into(), mesh: voxel_mesh(&boxes) }
     }
 
     /// Closed Z-axis cylinder (radius 15, z 0..60) with fan caps, outward CCW faces.
@@ -2121,7 +2587,7 @@ mod tests {
     #[test]
     fn auto_detects_humanoid_neck_and_joints() {
         let h = humanoid();
-        let pn = anatomical_pinch(&h.mesh, &SplitParams::default()).expect("neck pinch");
+        let pn = anatomical_pinch(&h.mesh, &h.mesh, &SplitParams::default()).expect("neck pinch");
         assert!(pn.label.starts_with("Neck") && (108.0..122.0).contains(&pn.origin.z), "{} z={}", pn.label, pn.origin.z);
         let r = split(&h.mesh, &SplitParams::default()).unwrap();
         assert!(r.report.watertight_a && r.report.watertight_b && !r.report.joints.is_empty());
@@ -2284,5 +2750,137 @@ mod tests {
         assert!(!out.is_empty() && out.iter().all(|p| !p.mesh.t.is_empty()));
         assert!(reports.iter().all(|r| r.plane_normal.z.abs() < 0.5), "comb must not be cut along its 3 mm Z");
         assert!(!suggest_cuts(&parts).is_empty());
+    }
+
+    type Bx = ([f32; 3], [f32; 3]);
+
+    /// Lean-neck figurine: 2 mm x-shift per 4 mm of neck height (~26 deg); `torso_x` = torso half width.
+    fn leaning_neck(torso_x: f32) -> Mesh {
+        let mut b: Vec<Bx> = vec![([-torso_x, -12.0, 0.0], [torso_x, 12.0, 60.0])];
+        for i in 0..6 {
+            let (x, z) = (2.0 * i as f32, 60.0 + 4.0 * i as f32);
+            b.push(([x - 6.0, -6.0, z], [x + 6.0, 6.0, z + 4.0]));
+        }
+        b.push(([-2.0, -12.0, 84.0], [22.0, 12.0, 110.0]));
+        voxel_mesh(&b)
+    }
+
+    #[test]
+    fn angled_neck_into_torso_and_shoulder_clip_stepdown() {
+        let p = SplitParams::default();
+        // Narrow shoulders: the nudged tilted plane is clean -> angled cut (8..38 deg, leaning +X), radius stays None.
+        let m = leaning_neck(8.0);
+        let pn = anatomical_pinch(&m, &m, &p).unwrap();
+        assert!(pn.label.starts_with("Neck"), "{}", pn.label);
+        assert!(pn.normal.z < 0.985 && pn.normal.z > 38f32.to_radians().cos() - 1e-3 && pn.normal.x > 0.1, "{:?}", pn.normal);
+        let a_neck = z_section_at(&m, pn.origin.z, 0.0, 110.0).area;
+        assert!(neck_plane_clean(&m, pn.origin, pn.normal, a_neck));
+        let cuts = suggest_cuts(&[PartMesh { name: "n".into(), mesh: m }]);
+        assert!(cuts[0].radius_mm.is_none() && cuts[0].normal.z < 0.985, "{:?}", cuts[0]);
+        // Wide flat shoulders: even the nudged full tilt would clip them -> step down until clean (or fall back to Z).
+        let w = leaning_neck(30.0);
+        let pw = anatomical_pinch(&w, &w, &p).unwrap();
+        let a_w = z_section_at(&w, pw.origin.z, 0.0, 110.0).area;
+        assert!(pw.normal.z >= pn.normal.z, "{:?} vs {:?}", pw.normal, pn.normal);
+        assert!(pw.normal == Vec3::Z || neck_plane_clean(&w, pw.origin, pw.normal, a_w), "{:?}", pw.normal);
+        // The un-stepped 26 deg plane at the chosen origin does clip the shoulders.
+        let n26 = Vec3::new(26f32.to_radians().sin(), 0.0, 26f32.to_radians().cos());
+        assert!(!neck_plane_clean(&w, pw.origin, n26, a_w));
+    }
+
+    /// Upright figure with hanging arms beside the torso and knee/thigh legs; `swap` exchanges X/Y; `waist` narrows
+    /// the torso; `arms` can be dropped.
+    fn limb_figure(swap: bool, waist: bool, arms: bool) -> PartMesh {
+        let mut b: Vec<Bx> = vec![
+            ([-6.0, -16.0, 0.0], [6.0, -4.0, 50.0]),    // knee/calf legs
+            ([-6.0, 4.0, 0.0], [6.0, 16.0, 50.0]),
+            ([-10.0, -18.0, 50.0], [10.0, -2.0, 80.0]), // tight thighs (16 mm, 4 mm apart)
+            ([-10.0, 2.0, 50.0], [10.0, 18.0, 80.0]),
+            ([-6.0, -6.0, 130.0], [6.0, 6.0, 138.0]),   // neck
+            ([-10.0, -10.0, 138.0], [10.0, 10.0, 178.0]), // head
+        ];
+        if waist {
+            b.extend([([-14.0, -14.0, 80.0], [14.0, 14.0, 98.0]), ([-10.0, -14.0, 98.0], [10.0, 14.0, 106.0]), ([-14.0, -14.0, 106.0], [14.0, 14.0, 130.0])]);
+        } else {
+            b.push(([-10.0, -14.0, 80.0], [10.0, 14.0, 130.0]));
+        }
+        if arms {
+            b.extend([([-6.0, 20.0, 84.0], [6.0, 32.0, 122.0]), ([-6.0, -32.0, 84.0], [6.0, -20.0, 122.0])]);
+            // shoulders join the arms to the torso above the hanging section
+            b.extend([([-6.0, 12.0, 122.0], [6.0, 32.0, 130.0]), ([-6.0, -32.0, 122.0], [6.0, -12.0, 130.0])]);
+        }
+        if swap {
+            b.iter_mut().for_each(|(l, h)| {
+                l.swap(0, 1);
+                h.swap(0, 1);
+            });
+        }
+        PartMesh { name: "limbs".into(), mesh: voxel_mesh(&b) }
+    }
+
+    fn rank(label: &str) -> u8 {
+        match label {
+            l if l.starts_with("Neck /") => 0,
+            l if l.starts_with("Arm") || l.contains("shoulder") => 1,
+            l if l.starts_with("Leg") => 2,
+            _ => 3,
+        }
+    }
+
+    #[test]
+    fn arms_and_legs_any_axis_with_strict_radius_gap_acceptance() {
+        let wall = SplitParams::default().min_wall;
+        for swap in [false, true] {
+            let fig = limb_figure(swap, false, true);
+            let cuts = suggest_cuts(std::slice::from_ref(&fig));
+            let lat = |c: &CutSpec| if swap { c.origin.x } else { c.origin.y };
+            let arms: Vec<_> = cuts.iter().filter(|c| rank(&c.label) == 1).collect();
+            let legs: Vec<_> = cuts.iter().filter(|c| rank(&c.label) == 2).collect();
+            assert_eq!((arms.len(), legs.len()), (2, 2), "swap={swap}: {cuts:#?}");
+            assert!(arms.iter().all(|c| (lat(c).abs() - 26.0).abs() < 1.0 && c.normal.z < -0.7), "{arms:?}");
+            // arm r_eq = 6.77: r >= r_eq + wall, and r <= dist_to_torso (12) - 1.5
+            assert!(arms.iter().all(|c| (6.77 + wall - 0.05..=10.5 + 1e-3).contains(&c.radius_mm.unwrap())), "{arms:?}");
+            // 4 mm-gap thighs (r_eq 10.1) are skipped for the knee (r_eq 6.77 -> r >= 8.37, r_max 12.5)
+            assert!(legs.iter().all(|c| c.origin.z < 50.5 && (6.77 + wall - 0.05..=12.5 + 1e-3).contains(&c.radius_mm.unwrap())), "{legs:?}");
+            let r = split_multi(&[fig], &cuts, false, [260.0, 260.0, 255.0]).unwrap();
+            assert!(r.all_watertight, "swap={swap}: {:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn waist_guard_and_priority_order_cap_6() {
+        let tag = |cs: &[CutSpec]| cs.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        // Without arms the torso waist (f >= 0.35, unbounded) is proposed; with hanging arms it is suppressed.
+        let bare = suggest_cuts(&[limb_figure(false, true, false)]);
+        assert!(bare.iter().any(|c| c.label.starts_with("Neck/waist") && c.radius_mm.is_none()), "{:?}", tag(&bare));
+        let cuts = suggest_cuts(&[limb_figure(false, true, true)]);
+        assert!(!cuts.iter().any(|c| c.label.starts_with("Neck/waist") && c.radius_mm.is_none()), "{:?}", tag(&cuts));
+        assert!(cuts.iter().filter(|c| c.radius_mm.is_some()).count() >= 4, "limb cuts survive the guard: {:?}", tag(&cuts));
+        assert!(cuts.len() <= 6 && cuts.iter().enumerate().all(|(i, c)| c.id == i));
+        assert!(cuts.windows(2).all(|w| rank(&w[0].label) <= rank(&w[1].label)), "{:?}", tag(&cuts));
+        assert_eq!(rank(&cuts[0].label), 0, "{:?}", tag(&cuts));
+        // Goku-style pedestal (f < 0.35) is never suppressed.
+        let c = suggest_cuts(&[humanoid()]);
+        assert!(c.len() <= 4 && rank(&c[0].label) == 0 && c[0].normal.z > 0.99, "{:?}", tag(&c));
+    }
+
+    #[test]
+    fn stroke_classified_ring_patch_line_and_simplification() {
+        let cyl = cylinder().mesh;
+        let ring: Vec<Vec3> = (0..400).map(|k| (k as f32 / 400.0 * std::f32::consts::TAU * 0.99).sin_cos()).map(|(s, c)| Vec3::new(15.0 * c, 15.0 * s, 40.0)).collect();
+        let (c, closed) = cut_from_stroke_classified(&cyl, &ring, 0.0).unwrap();
+        assert!(!closed && c.normal.z > 0.99 && (c.origin.z - 40.0).abs() < 1e-3 && c.radius_mm.unwrap() >= 15.0, "{c:?}");
+        // small closed loop lying on the side surface = patch
+        let patch: Vec<Vec3> = (0..30).map(|k| (k as f32 / 30.0 * std::f32::consts::TAU).sin_cos()).map(|(s, cc)| Vec3::new(5.0 * cc, -15.0, 30.0 + 5.0 * s)).collect();
+        let (p, closed) = cut_from_stroke_classified(&cyl, &patch, 0.0).unwrap();
+        assert!(closed && p.normal.y < -0.99, "{p:?}");
+        // open line across the side: horizontal cut, radius floor honoured
+        let line: Vec<Vec3> = (0..9).map(|k| Vec3::new(-6.0 + 1.5 * k as f32, -15.0, 40.0)).collect();
+        let (l, closed) = cut_from_stroke_classified(&cyl, &line, 20.0).unwrap();
+        assert!(!closed && l.normal.z.abs() > 0.99 && l.radius_mm.unwrap() >= 20.0, "{l:?}");
+        assert!(cut_from_stroke_classified(&cyl, &line[..2], 8.0).is_err());
+        // legacy API stays compatible
+        let nrm = vec![-Vec3::Y; line.len()];
+        assert!(cut_from_stroke(&[cylinder()], &line, &nrm, Vec3::Y).unwrap().normal.z.abs() > 0.99);
     }
 }

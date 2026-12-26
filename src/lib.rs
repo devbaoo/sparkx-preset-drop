@@ -9,6 +9,9 @@ pub mod preview3d;
 pub mod slicer;
 pub mod solidcraft;
 pub mod splitter;
+mod seam_seat;
+mod seam_sweep;
+pub use splitter::surface::{arrange_surface_parts, suggest_surface_seams, surface_seam_from_points, SurfaceSeam};
 pub mod validator;
 
 pub use analyzer::{
@@ -42,7 +45,7 @@ pub use slicer::{
 };
 pub use solidcraft::{export_and_launch_solidcraft, find_solidcraft, SolidCraftLaunchOutcome};
 pub use splitter::{
-    arrange_for_plate, cut_from_stroke, split, split_contour_cut, split_multi, split_multi_ex, split_parts, split_plane_only,
+    arrange_for_plate, cut_from_stroke, cut_from_stroke_classified, cut_from_stroke_classified_parts, split, split_contour_cut, split_multi, split_multi_ex, split_parts, split_plane_only,
     suggest_cuts, ContourCut, CutSpec, JointKind, MultiCutItem,
     JointSite, MultiSplitPart, MultiSplitResult, SplitMode, SplitParams, SplitReport, SplitResult,
 };

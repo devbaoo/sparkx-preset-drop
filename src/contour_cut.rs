@@ -54,15 +54,17 @@ fn signed_area(p: &[DVec2]) -> f64 {
     (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>() / 2.0
 }
 
-/// Dedup (< 0.1 mm), drop near-collinear points, force CCW.
+/// Dedup (< 0.4 mm),drop near-collinear points, force CCW.
+const MIN_EDGE_MM: f64 = 0.4;
+
 fn clean_polygon(pts: Vec<DVec2>) -> Vec<DVec2> {
     let mut v: Vec<DVec2> = Vec::new();
     for p in pts {
-        if v.last().is_none_or(|l| l.distance(p) >= 0.1) {
+        if v.last().is_none_or(|l| l.distance(p) >= MIN_EDGE_MM) {
             v.push(p);
         }
     }
-    while v.len() > 1 && v[0].distance(*v.last().unwrap()) < 0.1 {
+    while v.len() > 1 && v[0].distance(*v.last().unwrap()) < MIN_EDGE_MM {
         v.pop();
     }
     loop {
@@ -73,7 +75,11 @@ fn clean_polygon(pts: Vec<DVec2>) -> Vec<DVec2> {
         let idx = (0..n).find(|&i| {
             let (a, b, c) = (v[(i + n - 1) % n], v[i], v[(i + 1) % n]);
             let (e1, e2) = (b - a, c - b);
-            e1.perp_dot(e2).abs() < 1e-3 * e1.length() * e2.length()
+            // Drop a point if it is near-collinear jitter (sin(turn) < 0.02, ~1.1 deg) that continues forward
+            // (dot > -0.99, so sharp reversals are kept by this clause), OR if it is exactly collinear
+            // (sin(turn) < 1e-3), which also removes zero-width spikes. Real corners have a larger sin(turn).
+            e1.perp_dot(e2).abs() < 0.02 * e1.length() * e2.length() && e1.dot(e2) > -0.99 * e1.length() * e2.length()
+                || e1.perp_dot(e2).abs() < 1e-3 * e1.length() * e2.length()
         });
         match idx {
             Some(i) => {
@@ -231,18 +237,27 @@ pub(crate) fn run_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<Split
     let (lo2, hi2) = poly_2d.iter().fold((poly_2d[0], poly_2d[0]), |(l, h), &q| (l.min(q), h.max(q)));
     let (pole_pt, _) = pole(&cap_segs, lo2, hi2);
     let centroid = poly_2d.iter().sum::<DVec2>() / poly_2d.len() as f64;
+    let (plo, phi) = (lo2 - DVec2::splat(2.0), hi2 + DVec2::splat(2.0));
+    // Local triangles only (stroke AABB padded by shell depth), shared by all 3 thickness raycasts.
+    let cand_tris: Vec<[u32; 3]> = m
+        .t
+        .iter()
+        .filter(|t| {
+            let p = t.map(|i| m.v[i as usize]);
+            let q = p.map(|v| to2(v, o));
+            q[0].min(q[1]).min(q[2]).cmple(phi).all() && q[0].max(q[1]).max(q[2]).cmpge(plo).all()
+        })
+        .copied()
+        .collect();
     let mut t_local = f32::MAX;
     for s in [pole_pt, centroid, pole_pt.lerp(centroid, 0.5)] {
         if !in_poly(s, &poly_2d) {
             continue;
         }
         let (mut front, mut backs) = (f32::MIN, Vec::new());
-        for t in &m.t {
+        for t in &cand_tris {
             let [a, b, cc] = t.map(|i| m.v[i as usize]);
             let (qa, qb, qc) = (to2(a, o), to2(b, o), to2(cc, o));
-            if qa.min(qb).min(qc).cmpgt(hi2).any() || qa.max(qb).max(qc).cmplt(lo2).any() {
-                continue;
-            }
             let Some(bw) = bary(s, qa, qb, qc) else { continue };
             if bw.iter().any(|&x| x < -1e-9) {
                 continue;
@@ -275,7 +290,6 @@ pub(crate) fn run_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<Split
     let o_back = o + n * d_back;
 
     // Partition: far-away / back-facing triangles go straight to A, the front patch is clipped against the polygon.
-    let (plo, phi) = (lo2 - DVec2::splat(2.0), hi2 + DVec2::splat(2.0));
     let mut out_tris: Vec<[u32; 3]>;
     let mut in_tris: Vec<[u32; 3]>;
     let mut out_raw: Vec<[u32; 3]> = Vec::new();

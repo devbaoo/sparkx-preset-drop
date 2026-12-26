@@ -12,6 +12,7 @@ import type {
   MultiSplitResponseDto,
   PowerSettings,
   PresetRequest,
+  PreviewPartDto,
   SlicerMetrics,
   SplitRequestDto,
   SplitResponseDto,
@@ -20,6 +21,11 @@ import type {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function getInitialFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("get_initial_file");
 }
 
 export async function pickModelFile(): Promise<string | null> {
@@ -49,13 +55,63 @@ export async function getEnvironment(): Promise<EnvironmentDto> {
   return invoke<EnvironmentDto>("get_environment");
 }
 
+// One increasing sequence orders edits, jobs and reloads even if IPC arrives out of order.
+let revision = 0;
+let modelId = 0;
+let latestLoad = 0;
+const nextRevision = () => (revision = Math.max(Date.now() * 1000, revision + 1));
+const staleResult = () => new Error("Mô hình hoặc thiết lập đã thay đổi. Vui lòng thử lại.");
+
+export async function invalidateSplit(): Promise<void> {
+  const requestId = nextRevision();
+  if (isTauriRuntime()) await invoke("invalidate_split_cmd", { requestId });
+}
+
+function currentSplit<T extends { result_id: number }>(result: T): T {
+  if (result.result_id !== revision) throw staleResult();
+  return result;
+}
+
+function requireDesktop(): never {
+  throw new Error("Đường tách bề mặt cần ứng dụng Invora trên máy tính.");
+}
+
+// The native packet carries exact triangle arrays as little-endian f32, followed by
+// [response, buffer lengths] JSON and a u32 byte count. Avoid millions of JSON numbers.
+function previewPacket<T extends { preview_parts: PreviewPartDto[] }>(packet: ArrayBuffer): T {
+  const end = packet.byteLength - 4;
+  const start = end - new DataView(packet).getUint32(end, true);
+  const [response, sizes]: [T, number[][]] = JSON.parse(
+    new TextDecoder().decode(new Uint8Array(packet, start, end - start)),
+  );
+  let offset = 0;
+  const read = (length: number) => {
+    const data = new Float32Array(packet, offset, length);
+    offset += length * 4;
+    return data;
+  };
+  response.preview_parts.forEach((part, i) => {
+    const [positions, normals, colors] = sizes[i];
+    part.positions = read(positions);
+    part.normals = normals ? read(normals) : null;
+    part.vertex_colors = colors ? read(colors) : null;
+  });
+  if (offset !== start) throw new Error("Dữ liệu xem trước không hợp lệ.");
+  return response;
+}
+
 export async function loadModel(
   path: string,
   req: PresetRequest,
   power: PowerSettings,
 ): Promise<LoadModelResponse> {
-  if (!isTauriRuntime()) return buildMockLoadResponse(path);
-  return invoke<LoadModelResponse>("load_model", { path, req, power });
+  const requestId = latestLoad = nextRevision();
+  const result = isTauriRuntime()
+    ? previewPacket<LoadModelResponse>(await invoke<ArrayBuffer>("load_model", { path, req, power, requestId }))
+    : buildMockLoadResponse(path);
+  if (requestId !== latestLoad) throw staleResult();
+  modelId = requestId;
+  return result;
 }
 
 export async function generatePreset(
@@ -106,12 +162,14 @@ export async function installPreset(
 }
 
 export async function splitModel(params: SplitRequestDto): Promise<SplitResponseDto> {
+  const requestId = nextRevision();
   if (!isTauriRuntime()) return buildMockSplitResponse(params);
-  return invoke<SplitResponseDto>("split_model_cmd", { params });
+  return currentSplit(await invoke<SplitResponseDto>("split_model_cmd", { params, requestId, modelId }));
 }
 
-export async function suggestCuts(): Promise<CutSpecDto[]> {
+export async function suggestCuts(surface = false): Promise<CutSpecDto[]> {
   if (!isTauriRuntime()) {
+    if (surface) requireDesktop();
     const base = { joint: "tapered" as const, radial_clear: 0.2, axial_clear: 0.25, chamfer: 0.6, min_wall: 1.6, enabled: true };
     return [
       { ...base, id: 1, label: "Cổ", origin: [0, 0, 108], normal: [0, 0, 1], radius_mm: null },
@@ -119,16 +177,21 @@ export async function suggestCuts(): Promise<CutSpecDto[]> {
       { ...base, id: 3, label: "Vai phải", origin: [38, 0, 90], normal: [1, 0, 0], radius_mm: 20 },
     ];
   }
-  return invoke<CutSpecDto[]>("suggest_cuts_cmd");
+  const before = revision;
+  const cuts = await invoke<CutSpecDto[]>("suggest_cuts_cmd", { surface, modelId });
+  if (before !== revision) throw staleResult();
+  return cuts;
 }
 
 export async function strokeToCut(
   points: [number, number, number][],
   normals: [number, number, number][],
   viewDir: [number, number, number],
-  closedContour = false,
+  closedContour: boolean | null = null,
+  surface = false,
 ): Promise<CutSpecDto> {
   if (!isTauriRuntime()) {
+    if (surface) requireDesktop();
     const c = points.reduce((a, p) => [a[0] + p[0], a[1] + p[1], a[2] + p[2]], [0, 0, 0]).map((v) => v / points.length);
     return {
       id: 0,
@@ -142,13 +205,18 @@ export async function strokeToCut(
       chamfer: 0.6,
       min_wall: 1.6,
       enabled: true,
-      closed_contour: closedContour,
+      closed_contour: closedContour ?? false,
+      stroke_kind: closedContour ? "patch" : "ring",
     };
   }
-  return invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour });
+  const before = revision;
+  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, surface, modelId });
+  if (before !== revision) throw staleResult();
+  return cut;
 }
 
 export async function splitByColor(params: ColorSplitRequestDto): Promise<ColorSplitResponseDto> {
+  const requestId = nextRevision();
   if (!isTauriRuntime()) {
     const parts = Array.from({ length: 2 }, (_, i) => ({
       name: `Color_${i + 1}`,
@@ -163,6 +231,7 @@ export async function splitByColor(params: ColorSplitRequestDto): Promise<ColorS
     }));
     return {
       part_count: 2,
+      result_id: requestId,
       color_count: 2,
       merged_patch_count: 0,
       unjointed_patch_count: 0,
@@ -172,17 +241,20 @@ export async function splitByColor(params: ColorSplitRequestDto): Promise<ColorS
       preview_parts: parts,
     };
   }
-  return invoke<ColorSplitResponseDto>("split_by_color_cmd", { params });
+  return currentSplit(await invoke<ColorSplitResponseDto>("split_by_color_cmd", { params, requestId, modelId }));
 }
 
 export async function splitMulti(
   cuts: CutSpecDto[],
   arrangePlate: boolean,
 ): Promise<MultiSplitResponseDto> {
+  const requestId = nextRevision();
   if (!isTauriRuntime()) {
+    if (cuts.some((cut) => cut.enabled && cut.stroke_kind === "seam")) requireDesktop();
     const n = cuts.filter((c) => c.enabled).length;
     const zs = [0, ...cuts.filter((c) => c.enabled).map((c) => c.origin[2]).sort((a, b) => a - b), 159];
     return {
+      result_id: requestId,
       part_count: n + 1,
       all_watertight: true,
       warnings: [],
@@ -219,14 +291,17 @@ export async function splitMulti(
       })),
     };
   }
-  return invoke<MultiSplitResponseDto>("split_multi_cmd", { cuts, arrangePlate });
+  const packet = await invoke<ArrayBuffer>("split_multi_cmd", { cuts, arrangePlate, requestId, modelId });
+  return currentSplit(previewPacket<MultiSplitResponseDto>(packet));
 }
 
 export async function exportSplit(
   outPath: string | null,
   launchSolidcraft: boolean,
-  smooth = true,
+  smooth: boolean,
+  resultId: number,
 ): Promise<ActionOutcomeDto> {
+  if (!resultId || resultId !== revision) throw staleResult();
   if (!isTauriRuntime()) {
     return {
       ok: true,
@@ -236,7 +311,7 @@ export async function exportSplit(
       paths: [],
     };
   }
-  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth });
+  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth, resultId });
 }
 
 export async function computeCost(
@@ -500,6 +575,7 @@ function buildMockLoadResponse(path: string): LoadModelResponse {
 function buildMockSplitResponse(params: SplitRequestDto): SplitResponseDto {
   const z = params.mode === "manual_z" ? params.z_mm : 80;
   return {
+    result_id: revision,
     part_count: 2,
     report: {
       plane_origin: [0, 0, z],

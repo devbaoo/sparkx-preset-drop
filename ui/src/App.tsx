@@ -1,8 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
+import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Calculator,
+  ChevronDown,
   Download,
+  Keyboard,
+  Mouse,
+  PanelRightOpen,
+  Printer,
   FileBox,
   FolderOpen,
   Moon,
@@ -21,7 +28,9 @@ import {
   exportSplit,
   generatePreset,
   getEnvironment,
+  getInitialFile,
   installPreset,
+  invalidateSplit,
   isTauriRuntime,
   loadModel,
   pickModelFile,
@@ -35,9 +44,11 @@ import {
   suggestCuts,
 } from "./lib/api";
 import { COPY } from "./lib/i18n";
+import { matchShortcut, type BrushAction } from "./lib/shortcuts.ts";
 import {
   DEFAULT_POWER_SETTINGS,
   DEFAULT_PRESET_REQUEST,
+  type CameraPreset,
   type CutSpecDto,
   type EnvironmentDto,
   type Lang,
@@ -84,6 +95,20 @@ export function App() {
     return saved === "dark" ? "dark" : "light";
   });
   const [activeTab, setActiveTab] = useState<WorkflowTab>("analyze");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [session] = useState(createSplitSession);
+  const [loads] = useState(createSplitSession);
+  const [resultIsSurface, setResultIsSurface] = useState(false);
+  const [hiddenCutIds, setHiddenCutIds] = useState<number[]>([]);
+  const [hiddenPartIds, setHiddenPartIds] = useState<number[]>([]);
+  const [isolatedPart, setIsolatedPart] = useState<number | null>(null);
+  const [selectedPartId, setSelectedPartId] = useState<number | null>(null);
+  const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
+  const [pointDragMm, setPointDragMm] = useState<number | null>(null);
+  const [jointFocusReq, setJointFocusReq] = useState<{partIndex:number;seq:number} | null>(null);
+  const [pointMoveReq, setPointMoveReq] = useState<{deltaMm:number;seq:number} | null>(null);
+  const [showJoints, setShowJoints] = useState(true);
   const [exportSmooth, setExportSmooth] = useState(true);
   const [env, setEnv] = useState<EnvironmentDto | null>(null);
 
@@ -98,8 +123,24 @@ export function App() {
   const [selectedCutId, setSelectedCutId] = useState<number | null>(null);
   const [tool, setTool] = useState<ViewportTool>("orbit");
   const [cutHistory, setCutHistory] = useState<CutSpecDto[][]>([]);
+  const [redoCuts, setRedoCuts] = useState<CutSpecDto[][]>([]);
+  const [cameraViewReq, setCameraViewReq] = useState<{ view: CameraPreset; seq: number } | null>(null);
+  const [brushActionReq, setBrushActionReq] = useState<{ action: BrushAction; seq: number } | null>(null);
+  const [brushDraft, setBrushDraft] = useState({ hasStrokes: false, canUndo: false, canRedo: false });
+  const [wireframe, setWireframe] = useState(false);
+  const [showPlate, setShowPlate] = useState(false);
+  const [focusTransformSeq, setFocusTransformSeq] = useState(0);
   const cutsRef = useRef<CutSpecDto[]>([]);
   cutsRef.current = cutSpecs;
+  // Mirrors of the undo/redo stacks so updates never nest inside state updaters (StrictMode-safe).
+  const historyRef = useRef<CutSpecDto[][]>([]);
+  const redoRef = useRef<CutSpecDto[][]>([]);
+  const syncHistory = useCallback((h: CutSpecDto[][], r: CutSpecDto[][]) => {
+    historyRef.current = h;
+    redoRef.current = r;
+    setCutHistory(h);
+    setRedoCuts(r);
+  }, []);
   const lastEditRef = useRef<{ id: number; at: number } | null>(null);
   const cutSeq = useRef(1);
   const [showSplitView, setShowSplitView] = useState(false);
@@ -119,6 +160,60 @@ export function App() {
   const toastSeq = useRef(1);
 
   const t = COPY[lang];
+  const reviewing = activeTab === 'split' && showSplitView && splitResult !== null;
+  const drawing = tool === 'brush' || tool === 'seam';
+  const draftActive = drawing && brushDraft.hasStrokes;
+  const joints = useMemo(() => splitResult?.reports.flatMap(r => r.joints) ?? [], [splitResult]);
+  const exportReady = !splitting && !loading && !draftActive && canExport(splitResult,
+    resultIsSurface ? cutSpecs.filter(c => c.enabled && c.stroke_kind === 'seam').length : 0);
+
+  const resetReview = useCallback(() => {
+    setHiddenPartIds([]);
+    setIsolatedPart(null);
+    setSelectedPartId(null);
+    setJointFocusReq(null);
+    setShowJoints(true);
+  }, []);
+  const invalidate = useCallback(() => {
+    session.invalidate();
+    setSplitResult(null);
+    setResultIsSurface(false);
+    setShowSplitView(false);
+    setSplitting(false);
+    resetReview();
+    void invalidateSplit().catch(err => pushToast('err', String(err)));
+  }, [session, resetReview]);
+  const selectCut = useCallback((id: number | null) => {
+    setSelectedCutId(id);
+    setSelectedPointIndex(null);
+  }, []);
+  const togglePart = useCallback((id: number) => {
+    setIsolatedPart(null);
+    setHiddenPartIds(ids => toggleHidden(ids, id, isolatedPart));
+  }, [isolatedPart]);
+  const toggleCut = useCallback((id: number) => setHiddenCutIds(ids => toggleHidden(ids, id)), []);
+  const requestView = useCallback((view: CameraPreset) => {
+    setCameraViewReq(r => ({view, seq: (r?.seq ?? 0) + 1}));
+  }, []);
+  const showAll = () => {
+    if (!reviewing) { setHiddenCutIds([]); return; }
+    setHiddenPartIds([]);
+    setIsolatedPart(null);
+    setSelectedPartId(null);
+    setJointFocusReq(null);
+    requestView('fit');
+  };
+  const focusJoint = (partIndex: number) => {
+    if (!resultIsSurface || !splitResult) return;
+    const rest = inspectPair(splitResult.preview_parts.map(p => p.part_index), partIndex);
+    if (!rest) return;
+    setSelectedPartId(partIndex);
+    setHiddenPartIds(rest);
+    setIsolatedPart(null);
+    setShowJoints(true);
+    setExplodeMm(mm => Math.max(mm, 18));
+    setJointFocusReq(req => ({partIndex, seq: (req?.seq ?? 0) + 1}));
+  };
 
   // Single entry point for every cutSpecs mutation so Undo covers all of them.
   const mutateCuts = useCallback((fn: (prev: CutSpecDto[]) => CutSpecDto[], coalesceId?: number) => {
@@ -129,10 +224,15 @@ export function App() {
     lastEditRef.current = coalesceId != null ? { id: coalesceId, at: now } : null;
     const next = fn(prev);
     cutsRef.current = next;
-    if (!coalesce) setCutHistory((h) => [...h.slice(-49), prev]);
+    syncHistory(coalesce ? historyRef.current : [...historyRef.current.slice(-49), prev], []);
     setCutSpecs(next);
-    setSplitResult(null);
-  }, []);
+    invalidate();
+  }, [syncHistory, invalidate]);
+
+  // The viewport emits a single patch per finished gesture. Only numeric fields coalesce.
+  const commitGesture = useCallback((id: number, patch: Partial<CutSpecDto>) => {
+    mutateCuts(prev => prev.map(c => c.id === id ? {...c, ...patch} : c));
+  }, [mutateCuts]);
 
   const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
     const id = toastSeq.current++;
@@ -142,11 +242,23 @@ export function App() {
     }, 4500);
   }, []);
 
+  const leavingDraft = useCallback((next: WorkflowTab | ViewportTool | 'open') => {
+    if (!leavesDraft(draftActive, tool, next)) return false;
+    pushToast('info', t.workspace.draft);
+    return true;
+  }, [draftActive, tool, t, pushToast]);
+  const navigate = useCallback((tab: WorkflowTab) => {
+    if (leavingDraft(tab)) return;
+    setActiveTab(tab);
+    setCollapsed(false);
+  }, [leavingDraft]);
+
   // Apply light/dark class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
     localStorage.setItem("invora_theme", theme);
   }, [theme]);
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
 
   // Load environment on mount
   useEffect(() => {
@@ -188,16 +300,28 @@ export function App() {
 
   const handleOpenPath = useCallback(
     async (filePath: string) => {
+      if (leavingDraft('open')) return;
+      const current = loads.start();
       setLoading(true);
-      setSplitResult(null);
+      invalidate();
+      setModel(null);
+      setHiddenCutIds([]);
+      setCollapsed(false);
+      setPointMoveReq(null);
+      setSelectedPointIndex(null);
+      setBrushActionReq(null);
+      setBrushDraft({hasStrokes:false, canUndo:false, canRedo:false});
+      lastEditRef.current = null;
+      cutsRef.current = [];
       setCutSpecs([]);
-      setCutHistory([]);
+      syncHistory([], []);
       setSelectedCutId(null);
       setTool("orbit");
       setShowSplitView(false);
       setExplodeMm(0);
       try {
         const res = await loadModel(filePath, req, power);
+        if (!current()) return;
         setModel(res);
         const h = res.analysis
           ? (res.analysis.bbox_mm?.z ?? res.analysis.bbox_mm?.size_z ?? res.mesh_summary.bbox_mm[2])
@@ -208,13 +332,19 @@ export function App() {
         }
         pushToast("ok", COPY[lang].loaded(res.file_name));
       } catch (err) {
-        pushToast("err", String(err));
+        if (current()) pushToast("err", String(err));
       } finally {
-        setLoading(false);
+        if (current()) setLoading(false);
       }
     },
-    [req, power, lang, pushToast],
+    [req, power, lang, pushToast, loads, invalidate, syncHistory, leavingDraft],
   );
+
+  // Windows Open With: run once, including development StrictMode effect replay.
+  const [openInitial] = useState(() => openInitialDocument(loads, handleOpenPath));
+  useEffect(() => {
+    if (isTauriRuntime()) void openInitial(getInitialFile).catch(err => pushToast('err', String(err)));
+  }, [openInitial, pushToast]);
 
   // Native Tauri drag-and-drop listener
   useEffect(() => {
@@ -244,37 +374,12 @@ export function App() {
   }, [handleOpenPath]);
 
   const handleBrowse = useCallback(async () => {
+    if (leavingDraft('open')) return;
     const picked = await pickModelFile();
     if (picked) {
       await handleOpenPath(picked);
     }
-  }, [handleOpenPath]);
-
-  // Keyboard shortcuts (Ctrl+O to open, 1-5 to switch tabs)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        void handleBrowse();
-        return;
-      }
-      if (e.key === "Escape" && !e.defaultPrevented) setTool("orbit");
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-      const map: Record<string, WorkflowTab> = {
-        "1": "analyze",
-        "2": "preset",
-        "3": "split",
-        "4": "cost",
-        "5": "install",
-      };
-      if (map[e.key]) {
-        setActiveTab(map[e.key]);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleBrowse]);
+  }, [handleOpenPath, leavingDraft]);
 
   // Regenerate preset & cost when preset request changes
   const handleUpdateReq = useCallback(
@@ -341,20 +446,33 @@ export function App() {
   }, [req, pushToast]);
 
   const handlePickCutPoint = useCallback(
-    (p: [number, number, number]) => {
+    (p: [number, number, number], n?: [number, number, number]) => {
       const id = cutSeq.current++;
       const bmin = model?.mesh_summary.bbox_min ?? [0, 0, 0];
       const bmax = model?.mesh_summary.bbox_max ?? [0, 0, 0];
       const halfX = Math.max((bmax[0] - bmin[0]) / 2, 1);
-      const lateral = Math.abs(p[0] - (bmin[0] + bmax[0]) / 2) > halfX * 0.45;
+      const halfY = Math.max((bmax[1] - bmin[1]) / 2, 1);
+      const dx = Math.abs(p[0] - (bmin[0] + bmax[0]) / 2);
+      const dy = Math.abs(p[1] - (bmin[1] + bmax[1]) / 2);
+      const lateral = dx > halfX * 0.45 || dy > halfY * 0.45;
+      // Cut across the limb: normal along the dominant lateral offset (surface normal as tiebreak).
+      let axis: [number, number, number] = [0, 0, 1];
+      if (lateral) {
+        const byX = dx / halfX >= dy / halfY;
+        axis = byX ? [1, 0, 0] : [0, 1, 0];
+        if (n && Math.abs(Math.abs(n[0]) - Math.abs(n[1])) > 0.5) {
+          axis = Math.abs(n[0]) > Math.abs(n[1]) ? [1, 0, 0] : [0, 1, 0];
+        }
+      }
+      const radius = lateral ? Math.max(12, Math.min(halfX, halfY) * 0.25) : 20;
       mutateCuts((prev) => [
         ...prev,
         {
           id,
           label: `${COPY[lang].cutLabel.zone} #${id}`,
           origin: p,
-          normal: lateral ? [1, 0, 0] : [0, 0, 1],
-          radius_mm: 20,
+          normal: axis,
+          radius_mm: radius,
           joint: splitParams.joint,
           radial_clear: splitParams.radial_clear,
           axial_clear: splitParams.axial_clear,
@@ -363,33 +481,50 @@ export function App() {
           enabled: true,
         },
       ]);
-      setSelectedCutId(id);
+      selectCut(id);
     },
-    [model, lang, splitParams, mutateCuts],
+    [model, lang, splitParams, mutateCuts, selectCut],
   );
 
   const handleSetTool = useCallback((next: ViewportTool) => {
+    if (leavingDraft(next)) return;
     setTool(next);
-    if (next !== "orbit") setShowSplitView(false);
-  }, []);
+    if (next !== 'orbit') setShowSplitView(false);
+  }, [leavingDraft]);
+
+  const handleRedoCuts = useCallback(() => {
+    const r = redoRef.current;
+    if (r.length === 0) return;
+    const next = r[r.length - 1];
+    syncHistory([...historyRef.current.slice(-49), cutsRef.current], r.slice(0, -1));
+    cutsRef.current = next;
+    setCutSpecs(next);
+    setSelectedCutId((cur) => (next.some((c) => c.id === cur) ? cur : null));
+    setSelectedPointIndex(null);
+    setHiddenCutIds([]);
+    invalidate();
+    lastEditRef.current = null;
+  }, [syncHistory, invalidate]);
 
   const handleUndoCuts = useCallback(() => {
-    setCutHistory((h) => {
-      if (h.length === 0) return h;
-      const prev = h[h.length - 1];
-      cutsRef.current = prev;
-      setCutSpecs(prev);
-      setSelectedCutId((cur) => (prev.some((c) => c.id === cur) ? cur : null));
-      setSplitResult(null);
-      lastEditRef.current = null;
-      return h.slice(0, -1);
-    });
-  }, []);
+    const h = historyRef.current;
+    if (h.length === 0) return;
+    const prev = h[h.length - 1];
+    syncHistory(h.slice(0, -1), [...redoRef.current.slice(-19), cutsRef.current]);
+    cutsRef.current = prev;
+    setCutSpecs(prev);
+    setSelectedCutId((cur) => (prev.some((c) => c.id === cur) ? cur : null));
+    setSelectedPointIndex(null);
+    setHiddenCutIds([]);
+    invalidate();
+    lastEditRef.current = null;
+  }, [syncHistory, invalidate]);
 
   const handleClearCuts = useCallback(() => {
     mutateCuts(() => []);
-    setSelectedCutId(null);
-  }, [mutateCuts]);
+    selectCut(null);
+    setHiddenCutIds([]);
+  }, [mutateCuts, selectCut]);
 
   const handleAddPlane = useCallback(() => {
     const id = cutSeq.current++;
@@ -411,89 +546,95 @@ export function App() {
         enabled: true,
       },
     ]);
-    setSelectedCutId(id);
+    selectCut(id);
     setShowSplitView(false);
-  }, [model, lang, splitParams, mutateCuts]);
+  }, [model, lang, splitParams, mutateCuts, selectCut]);
 
   const handleBrushStroke = useCallback(
     async (
       points: [number, number, number][],
       normals: [number, number, number][],
       viewDir: [number, number, number],
-      closedContour = true,
-    ) => {
+      closedContour: boolean | null = null,
+      kind?: 'seam',
+    ): Promise<boolean> => {
+      const surface = kind === 'seam' || tool === 'seam';
+      if (splitting) return false;
+      const current = session.start();
       try {
-        const spec = await strokeToCut(points, normals, viewDir, closedContour);
+        const spec = await strokeToCut(points, normals, viewDir, closedContour, surface);
+        if (!current()) return false;
         const id = cutSeq.current++;
         mutateCuts((prev) => [
           ...prev,
-          {
+          withSourceStroke({
             ...spec,
             id,
-            label: `${COPY[lang].cutLabel.brush} #${id}`,
-            stroke: points,
+            label: surface ? spec.label : `${COPY[lang].cutLabel.brush} #${id}`,
+            stroke: surface ? spec.stroke ?? points : points,
             stroke_normals: normals,
-            closed_contour: closedContour,
-            joint: splitParams.joint,
+            closed_contour: closedContour ?? spec.closed_contour ?? false,
+            joint: surface ? 'keyed' : splitParams.joint,
             radial_clear: splitParams.radial_clear,
             axial_clear: splitParams.axial_clear,
             chamfer: splitParams.chamfer,
             min_wall: splitParams.min_wall,
             enabled: true,
-          },
+          }),
         ]);
-        setSelectedCutId(id);
+        selectCut(id);
+        if (surface) setTool('orbit');
+        return true;
       } catch (err) {
-        pushToast("err", String(err));
+        if (current()) pushToast("err", String(err));
+        return false;
       }
     },
-    [lang, splitParams, mutateCuts, pushToast],
+    [lang, splitParams, mutateCuts, pushToast, selectCut, tool, session, splitting],
   );
 
   const handleBrushTooShort = useCallback(() => {
     pushToast("err", COPY[lang].toast.strokeTooShort);
   }, [lang, pushToast]);
 
-  const handleAutoSuggest = useCallback(async () => {
-    try {
-      const cuts = await suggestCuts();
-      cutSeq.current = Math.max(cutSeq.current, ...cuts.map((c) => c.id + 1));
-      mutateCuts(() => cuts);
-      setSelectedCutId(cuts[0]?.id ?? null);
-      setShowSplitView(false);
-      setTool("orbit");
-    } catch (err) {
-      pushToast("err", String(err));
-    }
-  }, [pushToast, mutateCuts]);
-
-  const handleRunMultiSplit = useCallback(async () => {
-    if (!model) return;
+  const handleAutoSuggest = async (surface: boolean) => {
+    if (draftActive || !model || splitting) return;
+    const current = session.start();
     setSplitting(true);
     try {
-      const cuts = cutSpecs.map((c) => ({
-        ...c,
-        radial_clear: splitParams.radial_clear,
-        axial_clear: splitParams.axial_clear,
-      }));
-      const res = await splitMulti(cuts, splitParams.arrange_plate);
-      setSplitResult(res);
-      setShowSplitView(true);
-      setTool("orbit");
-      setExplodeMm(splitParams.arrange_plate ? 0 : 18);
-      pushToast("ok", COPY[lang].toast.splitDone(res.part_count));
+      const cuts = await suggestCuts(surface);
+      if (!current()) return;
+      if (surface && cutMode(cuts) !== 'surface') { pushToast('info', t.workspace.noSeams); return; }
+      cutSeq.current = Math.max(cutSeq.current, ...cuts.map(c => c.id + 1));
+      mutateCuts(() => cuts.map(withSourceStroke));
+      setHiddenCutIds([]);
+      selectCut(cuts[0]?.id ?? null);
+      setTool('orbit');
     } catch (err) {
-      pushToast("err", String(err));
+      if (current()) pushToast('err', String(err));
     } finally {
-      setSplitting(false);
+      if (current()) setSplitting(false);
     }
-  }, [model, cutSpecs, splitParams, lang, pushToast]);
+  };
 
-  const handleSplitByColor = useCallback(async () => {
-    if (!model) return;
+  const runPreview = async (byColor: boolean, isolateCutId?: number) => {
+    if (!model || draftActive || splitting) return;
+    const mode = cutMode(cutSpecs);
+    if (!byColor && mode === 'empty') return;
+    if (!byColor && mode === 'mixed') { pushToast('err', t.workspace.mixed); return; }
+    const surface = !byColor && mode === 'surface';
+    const cuts = cutSpecs.filter(c => c.enabled).map(c => ({
+      ...c, radial_clear: splitParams.radial_clear, axial_clear: splitParams.axial_clear,
+      chamfer: splitParams.chamfer, min_wall: splitParams.min_wall,
+    }));
+    const current = session.start();
+    resetReview();
+    setSplitResult(null);
+    setShowSplitView(false);
+    setResultIsSurface(false);
     setSplitting(true);
     try {
-      const res = await splitByColor({
+      const res = byColor ? await splitByColor({
         joint: splitParams.joint,
         radial_clear: splitParams.radial_clear,
         axial_clear: splitParams.axial_clear,
@@ -501,21 +642,30 @@ export function App() {
         min_wall: splitParams.min_wall,
         arrange_plate: splitParams.arrange_plate,
         small_patch_policy: smallPatchPolicy,
-      });
+      }) : await splitMulti(cuts, splitParams.arrange_plate);
+      if (!current()) return;
+      const index = cuts.findIndex(c => c.id === isolateCutId);
+      if (surface && index >= 0) {
+        setIsolatedPart(index + 1);
+        setSelectedPartId(index + 1);
+      }
+      setResultIsSurface(surface);
       setSplitResult(res);
       setShowSplitView(true);
-      setTool("orbit");
-      setExplodeMm(splitParams.arrange_plate ? 0 : 18);
-      pushToast("ok", COPY[lang].toast.splitDone(res.part_count));
+      setTool('orbit');
+      setExplodeMm(surface ? 30 : splitParams.arrange_plate ? 0 : 18);
+      if (!canExport(res, surface ? cuts.length : 0)) pushToast('err', t.workspace.blocked);
     } catch (err) {
-      pushToast("err", String(err));
+      if (current()) pushToast('err', String(err));
     } finally {
-      setSplitting(false);
+      if (current()) setSplitting(false);
     }
-  }, [model, splitParams, smallPatchPolicy, lang, pushToast]);
+  };
 
   const handleExportSplit = useCallback(
     async (launchSolidcraft: boolean) => {
+      if (!splitResult || !exportReady) { pushToast('err', t.solidcraft.exportNeedsSplit); return; }
+      const current = session.current();
       try {
         let outPath: string | null = null;
         if (!launchSolidcraft && model) {
@@ -523,14 +673,126 @@ export function App() {
           outPath = await pickSavePath(`${stem}_split.3mf`, ["3mf", "stl"]);
           if (!outPath) return;
         }
-        const res = await exportSplit(outPath, launchSolidcraft, exportSmooth);
-        pushToast("ok", res.message);
+        if (!current()) return;
+        const res = await exportSplit(outPath, launchSolidcraft, !resultIsSurface && exportSmooth, splitResult.result_id);
+        if (current()) pushToast(res.ok ? 'ok' : 'err', res.message);
       } catch (err) {
-        pushToast("err", String(err));
+        if (current()) pushToast('err', String(err));
       }
     },
-    [model, pushToast, exportSmooth],
+    [model, pushToast, exportSmooth, resultIsSurface, splitResult, exportReady, t, session],
   );
+
+  // Single-owner keyboard dispatcher (SolidCraft-aligned); see lib/shortcuts.ts.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || searchOpen) return;
+      const el = e.target as HTMLElement | null;
+      const intent = matchShortcut(
+        {
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          isComposing: e.isComposing,
+          targetTag: el?.tagName,
+          isContentEditable: el?.isContentEditable,
+        },
+        {
+          hasModel: model != null,
+          activeTab,
+          tool,
+          showSplit: showSplitView,
+          hasSplitResult: splitResult != null,
+          hasSelectedCut: !reviewing && selectedCutId != null,
+          brushDraft,
+        },
+      );
+      if (!intent) return;
+      const brushActive = drawing && !showSplitView;
+      if (intent.type !== "tab") e.preventDefault();
+      switch (intent.type) {
+        case 'search':
+          setSearchOpen(true);
+          break;
+        case 'toggleVisibility':
+          if (reviewing && selectedPartId !== null) togglePart(selectedPartId);
+          else if (!reviewing && selectedCutId !== null) toggleCut(selectedCutId);
+          break;
+        case "open":
+          void handleBrowse();
+          break;
+        case "exportSplit":
+          if (splitResult) void handleExportSplit(false);
+          else pushToast("err", COPY[lang].solidcraft.exportNeedsSplit);
+          break;
+        case "tab":
+          navigate(intent.tab);
+          break;
+        case "camera":
+          setCameraViewReq((r) => ({ view: intent.view, seq: (r?.seq ?? 0) + 1 }));
+          break;
+        case "wireframe":
+          setWireframe((v) => !v);
+          break;
+        case "plate":
+          setShowPlate((v) => !v);
+          break;
+        case "toggleView":
+          if (splitResult && !draftActive) setShowSplitView((v) => !v);
+          break;
+        case "toggleCutEnabled":
+          mutateCuts((prev) => prev.map((c) => (c.id === selectedCutId ? { ...c, enabled: !c.enabled } : c)));
+          break;
+        case "tool":
+          handleSetTool(intent.tool);
+          break;
+        case "focusTransform":
+          if (tool !== "orbit") handleSetTool("orbit");
+          if (selectedCutId != null) setFocusTransformSeq((n) => n + 1);
+          break;
+        case "undo":
+          handleUndoCuts();
+          break;
+        case "redo":
+          handleRedoCuts();
+          break;
+        case "deleteCut":
+          mutateCuts((prev) => prev.filter((c) => c.id !== selectedCutId));
+          setSelectedCutId(null);
+          break;
+        case "escape":
+          if (reviewing) { setSelectedPartId(null); setIsolatedPart(null); setHiddenPartIds([]); }
+          else if (selectedPointIndex !== null) setSelectedPointIndex(null);
+          else if (!brushActive) { setTool('orbit'); selectCut(null); }
+          break;
+        case "brush":
+          setBrushActionReq((r) => ({ action: intent.action, seq: (r?.seq ?? 0) + 1 }));
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    model,
+    activeTab,
+    tool,
+    showSplitView,
+    splitResult,
+    selectedCutId,
+    brushDraft, drawing, draftActive, searchOpen, reviewing, selectedPartId, selectedPointIndex,
+    togglePart, toggleCut, selectCut, navigate,
+    lang,
+    handleBrowse,
+    handleExportSplit,
+    handleSetTool,
+    handleUndoCuts,
+    handleRedoCuts,
+    mutateCuts,
+    pushToast,
+  ]);
 
   const handleRunSlicer = useCallback(async () => {
     if (!model) return;
@@ -572,137 +834,66 @@ export function App() {
     { id: "install", label: t.tabs.install, icon: <Settings2 className="w-3.5 h-3.5" /> },
   ];
 
-  const modelHeightMm = model
-    ? model.analysis
-      ? model.analysis.bbox_mm.size_z
-      : model.mesh_summary.bbox_mm[2]
-    : 120;
+  const modelHeightMm = model?.mesh_summary.bbox_mm[2];
+  const splitActive = activeTab === 'split' && !!model;
+  const draftAction = (action: BrushAction) => setBrushActionReq(req => ({action, seq: (req?.seq ?? 0) + 1}));
 
   const modelMinZ = model ? model.mesh_summary.bbox_min[2] : 0;
 
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden" style={{ background: "var(--studio-bg)" }}>
-      {/* Top Studio Bar */}
-      <header
-        className="h-13 shrink-0 flex items-center justify-between gap-4 px-4 border-b"
-        style={{
-          background: "var(--studio-surface)",
-          borderColor: "var(--studio-border)",
-        }}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <InvoraLogoMark className="w-6 h-6" />
-            <span className="font-display font-semibold text-[14.5px] tracking-tight">
-              {t.appName}
-            </span>
-          </div>
-
-          <div className="w-px h-5 shrink-0" style={{ background: "var(--studio-border)" }} />
-
-          {model ? (
-            <div className="flex items-center gap-2 min-w-0">
-              <div
-                className="flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-medium min-w-0"
-                style={{
-                  background: "var(--studio-well)",
-                  borderColor: "var(--studio-border)",
-                }}
-              >
-                <FileBox className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--studio-accent)" }} />
-                <span className="truncate max-w-[160px] lg:max-w-[240px]">{model.file_name}</span>
-              </div>
-              <StudioButton size="sm" variant="secondary" onClick={handleBrowse}>
-                <FolderOpen className="w-3.5 h-3.5" />
-                {t.changeFile}
-              </StudioButton>
-            </div>
-          ) : (
-            <StudioButton size="sm" variant="secondary" onClick={handleBrowse}>
-              <FolderOpen className="w-3.5 h-3.5" />
-              {t.openFile}
-            </StudioButton>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          {update?.has_update && (
-            <button
-              type="button"
-              onClick={() => setActiveTab("install")}
-              className="studio-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border"
-              style={{
-                background: "rgba(245, 158, 11, 0.14)",
-                borderColor: "rgba(245, 158, 11, 0.45)",
-                color: "#b45309",
-              }}
-            >
-              <Download className="w-3 h-3" />
-              {t.install.updateAvailable} · v{update.latest_version}
-            </button>
-          )}
-          <div
-            className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
-            style={{
-              background: "var(--studio-well)",
-              color: "var(--studio-ink-secondary)",
-            }}
-          >
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: "var(--studio-ok)" }} />
-            <span className="font-mono-num">SPARKX i7 · 0.4 mm</span>
-          </div>
-
-          {/* VI / EN toggle */}
-          <div
-            className="flex items-center p-0.5 rounded-lg"
-            style={{ background: "var(--studio-well)" }}
-          >
-            {(["vi", "en"] as Lang[]).map((code) => (
-              <button
-                key={code}
-                type="button"
-                onClick={() => setLang(code)}
-                className="studio-btn px-2 py-1 rounded-md text-[11.5px] font-semibold uppercase"
-                style={{
-                  background: lang === code ? "var(--studio-surface)" : "transparent",
-                  color: lang === code ? "var(--studio-ink)" : "var(--studio-ink-muted)",
-                  boxShadow: lang === code ? "0 1px 2px rgba(0,0,0,0.07)" : "none",
-                }}
-              >
-                {code}
-              </button>
-            ))}
-          </div>
-
-          {/* Light / Dark theme toggle */}
-          <button
-            type="button"
-            onClick={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
-            className="studio-btn p-2 rounded-lg border"
-            style={{
-              background: "var(--studio-surface)",
-              borderColor: "var(--studio-border)",
-              color: "var(--studio-ink-secondary)",
-            }}
-            aria-label={t.toggleTheme}
-          >
-            {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+    <div className="studio-app flex flex-col h-screen w-screen overflow-hidden">
+      <header className="studio-header">
+        <div className="studio-file">
+          <div className="studio-brand"><InvoraLogoMark className="w-8 h-8" /><span>{t.appName}</span></div>
+          <button type="button" className="studio-open" onClick={handleBrowse}
+            aria-label={model ? `${t.changeFile}: ${model.file_name}` : t.openFile} title={model?.file_name ?? t.openFile}>
+            <FolderOpen/><span>{model?.file_name ?? t.openFile}</span>{model && <ChevronDown/>}
           </button>
+        </div>
+        <nav aria-label={t.workspace.chooseTab} className="studio-nav">
+          {tabItems.map(tab => <button key={tab.id} type="button" title={tab.label} aria-label={tab.label}
+            aria-current={activeTab === tab.id ? 'page' : undefined} onClick={() => navigate(tab.id)}>
+            {tab.icon}<span>{tab.label}</span>
+          </button>)}
+        </nav>
+        <div className="studio-controls">
+          {update?.has_update && <button type="button" className="studio-update" onClick={() => navigate('install')}
+            title={`${t.install.updateAvailable} · v${update.latest_version}`} aria-label={t.install.updateAvailable}><Download/></button>}
+          <button type="button" onClick={() => setSearchOpen(true)} aria-label={t.solidcraft.shortcutsCard} title={t.solidcraft.shortcutsCard + ' (S)'}><Keyboard/></button>
+          <button type="button" className="studio-locale" onClick={() => setLang(lang === 'vi' ? 'en' : 'vi')}
+            aria-label={lang === 'vi' ? 'Switch to English' : 'Chuyển sang Tiếng Việt'} title={lang === 'vi' ? 'English' : 'Tiếng Việt'}>{lang.toUpperCase()}</button>
+          <button type="button" aria-label={t.toggleTheme} title={t.toggleTheme} aria-pressed={theme === 'dark'}
+            onClick={() => setTheme(prev => prev === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Moon/> : <Sun/>}</button>
         </div>
       </header>
 
       {/* Main Studio Body: 3D Viewport + Right Inspector */}
-      <main className="flex-1 flex min-h-0 overflow-hidden">
+      <main className="studio-body flex-1 flex min-h-0 overflow-hidden">
         {/* Left/Center 3D Studio Viewport */}
         <div className="relative flex-1 flex min-w-0 min-h-0">
         <ErrorBoundary lang={lang} compact>
         <Viewport3D
           parts={model?.preview_parts ?? []}
           splitParts={splitResult?.preview_parts ?? null}
-          showSplit={showSplitView}
+          showSplit={reviewing}
           onToggleSplitView={setShowSplitView}
-          joints={splitResult?.reports.flatMap((r) => r.joints) ?? []}
+          splitActive={splitActive}
+          resultIsSurface={resultIsSurface}
+          reports={splitResult?.reports}
+          hiddenCutIds={hiddenCutIds}
+          hiddenPartIds={reviewing ? hiddenPartIds : undefined}
+          selectedPointIndex={selectedPointIndex}
+          onSelectPoint={setSelectedPointIndex}
+          selectedPartId={reviewing ? selectedPartId : null}
+          onSelectPart={setSelectedPartId}
+          isolatedPart={reviewing ? isolatedPart : null}
+          onIsolatePart={setIsolatedPart}
+          showJoints={reviewing && showJoints}
+          jointFocusReq={reviewing ? jointFocusReq : null}
+          pointMoveReq={pointMoveReq}
+          onPointDragMm={setPointDragMm}
+          joints={joints}
           explodeMm={explodeMm}
           onExplodeChange={setExplodeMm}
           cutPlaneZ={null}
@@ -710,11 +901,16 @@ export function App() {
           selectedCutId={selectedCutId}
           tool={activeTab === "split" ? tool : "orbit"}
           onPickCutPoint={handlePickCutPoint}
-          onSelectCut={setSelectedCutId}
-          onUpdateCut={(id, patch) =>
-            mutateCuts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)), id)
-          }
-          onBrushStroke={(p, n, v, cc) => void handleBrushStroke(p, n, v, cc)}
+          onSelectCut={selectCut}
+          onUpdateCut={commitGesture}
+          cameraViewReq={cameraViewReq}
+          wireframe={wireframe}
+          onToggleWireframe={() => setWireframe((v) => !v)}
+          showPlate={showPlate}
+          onTogglePlate={() => setShowPlate((v) => !v)}
+          brushActionReq={brushActionReq}
+          onBrushDraftState={setBrushDraft}
+          onBrushStroke={handleBrushStroke}
           onBrushTooShort={handleBrushTooShort}
           modelMinZ={modelMinZ}
           theme={theme}
@@ -722,6 +918,12 @@ export function App() {
           loading={loading}
         />
         </ErrorBoundary>
+          {model && <CanvasTools lang={lang} tool={tool} editing={splitActive && !reviewing}
+            busy={splitting || draftActive} onSetTool={handleSetTool} onAddPlane={handleAddPlane} onCamera={requestView}
+            canUndo={draftActive ? brushDraft.canUndo : cutHistory.length > 0}
+            canRedo={drawing && brushDraft.canRedo || !draftActive && redoCuts.length > 0}
+            onUndo={draftActive ? () => draftAction('undo') : handleUndoCuts}
+            onRedo={drawing && brushDraft.canRedo ? () => draftAction('redo') : handleRedoCuts}/>}
 
           {/* Welcome Empty State: sibling of the viewport so a WebGL/viewport failure never hides it */}
           {!model && !loading && (
@@ -794,41 +996,11 @@ export function App() {
         </div>
 
         {/* Right Studio Inspector */}
-        <aside
-          className="w-[340px] lg:w-[410px] xl:w-[430px] shrink-0 flex flex-col border-l min-h-0"
-          style={{
-            background: "var(--studio-surface)",
-            borderColor: "var(--studio-border)",
-          }}
-        >
-          {/* Inspector Tab Bar */}
-          <nav
-            className="grid grid-cols-5 gap-1 p-2 border-b shrink-0"
-            style={{ borderColor: "var(--studio-border)" }}
-          >
-            {tabItems.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  title={tab.label}
-                  className="studio-btn flex flex-col items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] lg:text-[11px] font-medium"
-                  style={{
-                    background: active ? "var(--studio-accent-soft)" : "transparent",
-                    color: active ? "var(--studio-accent-ink)" : "var(--studio-ink-secondary)",
-                  }}
-                >
-                  {tab.icon}
-                  <span className="truncate max-w-full">{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Inspector Scrollable Content */}
-          <div className="flex-1 overflow-y-auto studio-scroll p-4">
+        {splitActive && collapsed ? (
+          <button className="studio-restore" title={t.workspace.openPanel} aria-label={t.workspace.openPanel}
+            type="button" onClick={() => setCollapsed(false)}><PanelRightOpen size={18}/></button>
+        ) : <aside className={`studio-inspector${splitActive ? ' inspector-split' : ''}`}>
+          <div className={splitActive ? 'flex flex-1 flex-col min-h-0' : 'flex-1 overflow-y-auto studio-scroll p-4'}>
             {activeTab === "install" ? (
               <InstallTab
                 env={env}
@@ -887,7 +1059,7 @@ export function App() {
                 )}
               </div>
             ) : activeTab === "analyze" ? (
-              <AnalyzeTab model={model} lang={lang} onNavigate={setActiveTab} />
+              <AnalyzeTab model={model} lang={lang} onNavigate={navigate} />
             ) : activeTab === "preset" ? (
               <PresetTab
                 req={req}
@@ -913,24 +1085,57 @@ export function App() {
                 splitting={splitting}
                 colorCount={model.color_count}
                 smallPatchPolicy={smallPatchPolicy}
-                onChangeSmallPatchPolicy={setSmallPatchPolicy}
-                onSplitByColor={() => void handleSplitByColor()}
+                onChangeSmallPatchPolicy={policy => { invalidate(); setSmallPatchPolicy(policy); }}
+                onSplitByColor={() => void runPreview(true)}
                 lang={lang}
-                onUpdateParams={(p) => setSplitParams((prev) => ({ ...prev, ...p }))}
+                onUpdateParams={patch => { invalidate(); setSplitParams(prev => ({ ...prev, ...patch })); }}
+                onCollapse={() => setCollapsed(true)}
+                showSplit={reviewing}
+                onToggleSplitView={setShowSplitView}
+                draftActive={draftActive}
+                canExport={exportReady}
+                resultIsSurface={resultIsSurface}
+                hiddenCutIds={hiddenCutIds}
+                onToggleCutVisibility={toggleCut}
+                selectedPointIndex={selectedPointIndex}
+                onSelectPoint={setSelectedPointIndex}
+                pointDragMm={pointDragMm}
+                initialStroke={sourceStroke(cutSpecs.find(c => c.id === selectedCutId))}
+                onMovePoint={deltaMm => setPointMoveReq(r => ({deltaMm, seq: (r?.seq ?? 0) + 1}))}
+                isolatedPart={isolatedPart}
+                onIsolatePart={id => {
+                  setIsolatedPart(id);
+                  setHiddenPartIds([]);
+                  setSelectedPartId(id);
+                  requestView('fit');
+                }}
+                hiddenPartIds={hiddenPartIds}
+                onTogglePartVisibility={togglePart}
+                selectedPartId={selectedPartId}
+                onSelectPart={setSelectedPartId}
+                onFocusJoint={focusJoint}
+                showJoints={showJoints}
+                onShowJoints={setShowJoints}
+                explodeMm={explodeMm}
+                onExplodeChange={setExplodeMm}
+                onShowAll={showAll}
                 onSetTool={handleSetTool}
                 onAddPlane={handleAddPlane}
                 onUndo={handleUndoCuts}
+                canRedo={redoCuts.length > 0}
+                onRedo={handleRedoCuts}
+                focusTransformSeq={focusTransformSeq}
                 onClearCuts={handleClearCuts}
-                onAutoSuggest={() => void handleAutoSuggest()}
-                onSelectCut={setSelectedCutId}
+                onAutoSuggest={handleAutoSuggest}
+                onSelectCut={selectCut}
                 onUpdateCut={(id, patch) =>
-                  mutateCuts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)), id)
+                  mutateCuts(prev => prev.map(c => c.id === id ? { ...c, ...patch } : c), patch.stroke ? undefined : id)
                 }
                 onRemoveCut={(id) => {
                   mutateCuts((prev) => prev.filter((c) => c.id !== id));
                   setSelectedCutId((cur) => (cur === id ? null : cur));
                 }}
-                onRunMultiSplit={() => void handleRunMultiSplit()}
+                onRunMultiSplit={id => void runPreview(false, id)}
                 exportSmooth={exportSmooth}
                 onChangeExportSmooth={setExportSmooth}
                 onExport3mf={() => void handleExportSplit(false)}
@@ -953,9 +1158,18 @@ export function App() {
               />
             )}
           </div>
-        </aside>
+        </aside>}
       </main>
-
+      <footer className="studio-footer">
+        <span className="mouse-hints"><Mouse size={15}/>{t.viewport.hint}</span>
+        {model && <>
+          <span className="triangle-label">{model.mesh_summary.total_triangles.toLocaleString(lang)} {t.analyze.triangles.toLowerCase()}</span>
+          <span className="height-label">{t.workspace.height} {modelHeightMm?.toLocaleString(lang, {maximumFractionDigits: 2})} mm</span>
+        </>}
+        <span className="printer-label"><Printer size={15}/>{req.printer} · {req.nozzle} mm</span>
+        <span>{!isTauriRuntime() ? t.workspace.demo : reviewing ? t.workspace.preview : model ? t.workspace.original : t.noFile}</span>
+      </footer>
+      {searchOpen && <ShortcutSearch lang={lang} onClose={() => setSearchOpen(false)}/>}
       <ToastStack
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}

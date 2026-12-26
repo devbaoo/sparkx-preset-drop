@@ -33,7 +33,7 @@ export const StudioButton: React.FC<
     variant === "primary"
       ? {
           background: "var(--studio-accent)",
-          color: "#ffffff",
+          color: "var(--studio-on-accent)",
           borderColor: "transparent",
         }
       : variant === "secondary"
@@ -129,6 +129,7 @@ export const SliderRow: React.FC<{
     </div>
     <input
       type="range"
+      aria-label={label}
       min={min}
       max={max}
       step={step}
@@ -218,7 +219,7 @@ export const ToastStack: React.FC<{
 }> = ({ toasts, onDismiss }) => {
   if (toasts.length === 0) return null;
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm">
+    <div aria-live="polite" className="studio-toasts fixed z-50 flex flex-col gap-2 max-w-sm">
       {toasts.map((t) => (
         <div
           key={t.id}
@@ -240,6 +241,7 @@ export const ToastStack: React.FC<{
           <button
             type="button"
             onClick={() => onDismiss(t.id)}
+            aria-label={document.documentElement.lang === "vi" ? "Đóng" : "Close"}
             className="studio-btn p-0.5 rounded"
             style={{ color: "var(--studio-ink-muted)" }}
           >

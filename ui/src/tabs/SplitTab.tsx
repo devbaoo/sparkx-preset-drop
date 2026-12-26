@@ -1,38 +1,22 @@
-import React from "react";
 import {
-  AlertTriangle,
-  ArrowUpDown,
-  CheckCircle2,
-  Crosshair,
-  Palette,
-  Download,
-  ExternalLink,
-  PenTool,
-  Plus,
-  Rotate3d,
-  Scissors,
-  Sparkles,
-  Trash2,
-  Undo2,
-} from "lucide-react";
+  ArrowRight, ChevronDown, Eye, Focus, Palette, PanelRightClose, PenTool, Plus,
+  RotateCcw, Scan, Sparkles, Spline, Trash2,
+} from 'lucide-react';
 import type {
-  CutSpecDto,
-  Lang,
-  MultiSplitResponseDto,
-  SmallPatchPolicy,
-  SplitRequestDto,
-  ViewportTool,
-} from "../lib/types";
-import { COPY } from "../lib/i18n";
-import { formatNumber } from "../lib/i18n";
-import {
-  SliderRow,
-  StatusBadge,
-  StudioButton,
-  ToggleSwitch,
-} from "../components/StudioPrimitives";
+  CutSpecDto, Lang, MultiSplitResponseDto, SmallPatchPolicy, SplitRequestDto, ViewportTool,
+} from '../lib/types';
+import { COPY, formatNumber } from '../lib/i18n';
+import { seamName, seamPart, splitCopy, splitNumber } from '../lib/splitCopy';
+import { cutMode } from '../lib/splitSession';
+import { changeKnot } from '../lib/studioGeometry';
+import { SOLIDCRAFT_SHORTCUTS } from '../lib/shortcuts';
+import { SegmentedControl, ToggleSwitch } from '../components/StudioPrimitives';
+import { IconButton, Millimeters, Visibility } from './splitControls';
+import { PlaneEditor } from './splitPlane';
+import { SplitReview } from './splitReview';
+import './splitInspector.css';
 
-interface SplitTabProps {
+export interface SplitTabProps {
   params: SplitRequestDto;
   cuts: CutSpecDto[];
   selectedCutId: number | null;
@@ -51,464 +35,196 @@ interface SplitTabProps {
   onAddPlane: () => void;
   onUndo: () => void;
   onClearCuts: () => void;
-  onAutoSuggest: () => void;
+  onAutoSuggest: (surface: boolean) => void;
   onSelectCut: (id: number) => void;
   onUpdateCut: (id: number, patch: Partial<CutSpecDto>) => void;
   onRemoveCut: (id: number) => void;
-  onRunMultiSplit: () => void;
+  onRunMultiSplit: (isolateCutId?: number) => void;
   exportSmooth: boolean;
   onChangeExportSmooth: (v: boolean) => void;
   onExport3mf: () => void;
   onOpenSolidcraft: () => void;
+  canRedo: boolean;
+  onRedo: () => void;
+  focusTransformSeq?: number;
+  showSplit: boolean;
+  onToggleSplitView: (v: boolean) => void;
+  hiddenCutIds: number[];
+  onToggleCutVisibility: (id: number) => void;
+  selectedPointIndex: number | null;
+  onSelectPoint: (i: number | null) => void;
+  onMovePoint: (deltaMm: number) => void;
+  initialStroke?: CutSpecDto['stroke'];
+  pointDragMm?: number | null;
+  isolatedPart: number | null;
+  onIsolatePart: (id: number | null) => void;
+  hiddenPartIds: number[];
+  onTogglePartVisibility: (id: number) => void;
+  selectedPartId: number | null;
+  onSelectPart: (id: number | null) => void;
+  onFocusJoint: (partIndex: number) => void;
+  showJoints: boolean;
+  onShowJoints: (v: boolean) => void;
+  explodeMm: number;
+  onExplodeChange: (mm: number) => void;
+  canExport: boolean;
+  onCollapse: () => void;
+  draftActive: boolean;
+  onShowAll: () => void;
+  resultIsSurface: boolean;
 }
 
-type Vec3 = [number, number, number];
-
-const AXES: Record<string, Vec3> = { z: [0, 0, 1], x: [1, 0, 0], y: [0, 1, 0] };
-
-/** Dominant axis index and tilt (deg) of a normal away from that axis. */
-function axisTilt(n: Vec3): { k: number; tilt: number } {
-  const k = [0, 1, 2].reduce((m, i) => (Math.abs(n[i]) > Math.abs(n[m]) ? i : m), 0);
-  const len = Math.hypot(...n) || 1;
-  const c = Math.min(1, Math.abs(n[k]) / len);
-  return { k, tilt: Math.round((Math.acos(c) * 180) / Math.PI) };
+export function SplitTab(p: SplitTabProps) {
+  const t = splitCopy(p.lang);
+  const review = p.showSplit && p.result;
+  return <div className="split-inspector" lang={p.lang}>
+    <header>
+      <h2>{review ? t.preview : t.title}</h2>
+      <IconButton label={t.collapse} onClick={p.onCollapse}><PanelRightClose /></IconButton>
+    </header>
+    {review ? <SplitReview {...p} result={review} /> : <SplitEditor {...p} />}
+  </div>;
 }
 
+function SplitEditor(p: SplitTabProps) {
+  const { cuts, lang, params, tool, onUpdateCut, onUpdateParams } = p;
+  const t = splitCopy(lang);
+  const { split: s, solidcraft: sc, cutLabel } = COPY[lang];
+  const selected = cuts.find(c => c.id === p.selectedCutId);
+  const enabled = cuts.filter(c => c.enabled).length;
+  const mode = cutMode(cuts);
+  const blocked = p.splitting || p.draftActive || mode === 'mixed' || mode === 'empty';
+  const surface = selected?.stroke_kind === 'seam';
+  const busy = p.splitting || p.draftActive;
+  const multicolor = (p.colorCount ?? 0) >= 2;
 
-export const SplitTab: React.FC<SplitTabProps> = ({
-  params,
-  cuts,
-  selectedCutId,
-  tool,
-  canUndo,
-  result,
-  splitting,
-  colorCount,
-  smallPatchPolicy,
-  onChangeSmallPatchPolicy,
-  onSplitByColor,
-  lang,
-  onUpdateParams,
-  onSetTool,
-  onAddPlane,
-  onUndo,
-  onClearCuts,
-  onAutoSuggest,
-  onSelectCut,
-  onUpdateCut,
-  onRemoveCut,
-  onRunMultiSplit,
-  exportSmooth,
-  onChangeExportSmooth,
-  onExport3mf,
-  onOpenSolidcraft,
-}) => {
-  const t = COPY[lang].split;
-  const enabledCount = cuts.filter((c) => c.enabled).length;
-  const selected = cuts.find((c) => c.id === selectedCutId) ?? null;
-  const label = { color: "var(--studio-ink-secondary)" };
-
-  const joints: { id: CutSpecDto["joint"]; title: string; desc: string }[] = [
-    { id: "tapered", title: t.tapered, desc: t.taperedDesc },
-    { id: "keyed", title: t.keyed, desc: t.keyedDesc },
-    { id: "dovetail", title: t.dovetail, desc: t.dovetailDesc },
-  ];
-
-  const chips: { axis: string; title: string }[] = [
-    { axis: "z", title: t.axisZ },
-    { axis: "x", title: t.axisX },
-    { axis: "y", title: t.axisY },
-  ];
-
-  const dec = selected ? axisTilt(selected.normal) : null;
-
-  const setNormal = (n: Vec3) => {
-    if (!selected) return;
-    onUpdateCut(selected.id, { normal: n });
-  };
-
-  const tools: { id: ViewportTool; title: string; icon: React.ReactNode }[] = [
-    { id: "orbit", title: t.toolOrbit, icon: <Rotate3d className="w-4 h-4" /> },
-    { id: "pick", title: t.toolPick, icon: <Crosshair className="w-4 h-4" /> },
-    { id: "brush", title: t.toolBrush, icon: <PenTool className="w-4 h-4" /> },
-  ];
-
-  const reports = result?.reports ?? [];
-  const withJoints = reports.filter((r) => r.joints.length > 0);
-  const maxOf = (xs: number[]) => (xs.length ? Math.max(...xs) : null);
-  const minOf = (xs: number[]) => (xs.length ? Math.min(...xs) : null);
-  const metrics: { label: string; value: number | null; unit: string; digits: number }[] = [
-    { label: t.mVolErr, value: maxOf(reports.map((r) => Math.abs(r.volume_error_pct))), unit: "%", digits: 2 },
-    { label: t.mMinWall, value: minOf(withJoints.map((r) => r.min_measured_wall_mm)), unit: "mm", digits: 2 },
-    { label: t.mCapGap, value: maxOf(reports.map((r) => r.cap_gap_mm)), unit: "mm", digits: 3 },
-    { label: t.mInterlock, value: minOf(withJoints.map((r) => r.interlock_depth_mm)), unit: "mm", digits: 1 },
-    { label: t.mRadial, value: minOf(withJoints.map((r) => r.measured_radial_clear_mm)), unit: "mm", digits: 2 },
-    { label: t.mAxial, value: minOf(withJoints.map((r) => r.measured_axial_clear_mm)), unit: "mm", digits: 2 },
-  ];
-
-  return (
-    <div className="space-y-5">
-      {/* Tool switcher */}
-      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl" style={{ background: "var(--studio-well)" }}>
-        {tools.map((tl) => {
-          const on = tool === tl.id;
-          return (
-            <button
-              key={tl.id}
-              type="button"
-              onClick={() => onSetTool(tl.id)}
-              aria-pressed={on}
-              className="studio-btn flex items-center justify-center gap-1.5 px-1.5 py-2 rounded-lg text-[11.5px] font-semibold leading-tight"
-              style={{
-                background: on ? "var(--studio-accent)" : "transparent",
-                color: on ? "#ffffff" : "var(--studio-ink-secondary)",
-              }}
-            >
-              {tl.icon}
-              {tl.title}
-            </button>
-          );
-        })}
-      </div>
-
-      {(colorCount ?? 1) >= 2 && (
-        <div
-          className="p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2"
-          style={{ background: "var(--studio-accent-soft)", borderColor: "var(--studio-accent)", color: "var(--studio-accent-ink)" }}
-        >
-          <Palette className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{t.multicolorHint(colorCount!)}</span>
+  return <>
+    <div className="si-scroll">
+      <section>
+        <div className="si-actions">
+          <button className="si-button" disabled={busy} onClick={() => p.onAutoSuggest(true)}><Sparkles />{t.suggest}</button>
+          <button className="si-button" disabled={busy} aria-pressed={tool === 'seam'} onClick={() => p.onSetTool(tool === 'seam' ? 'orbit' : 'seam')}><PenTool />{t.draw}</button>
         </div>
-      )}
-
-      {/* Primary actions */}
-      <div className="grid grid-cols-2 gap-2">
-        <StudioButton variant="secondary" onClick={onAutoSuggest}>
-          <Sparkles className="w-4 h-4" />
-          {t.autoSuggest}
-        </StudioButton>
-        <StudioButton
-          variant={(colorCount ?? 1) >= 2 ? "primary" : "secondary"}
-          disabled={splitting || (colorCount ?? 1) < 2}
-          onClick={onSplitByColor}
-        >
-          <Palette className="w-4 h-4" />
-          {t.splitByColor}
-        </StudioButton>
-        <StudioButton variant="secondary" onClick={onAddPlane}>
-          <Plus className="w-4 h-4" />
-          {t.addPlane}
-        </StudioButton>
-        <StudioButton variant="secondary" disabled={!canUndo} onClick={onUndo}>
-          <Undo2 className="w-4 h-4" />
-          {t.undo}
-        </StudioButton>
-        <StudioButton variant="secondary" disabled={cuts.length === 0} onClick={onClearCuts}>
-          <Trash2 className="w-4 h-4" />
-          {t.clear}
-        </StudioButton>
-      </div>
-
-      {/* Cut list */}
-      {cuts.length === 0 ? (
-        <p className="text-xs leading-relaxed" style={{ color: "var(--studio-ink-muted)" }}>
-          {t.emptyCuts}
-        </p>
-      ) : (
-        <div className="space-y-1.5">
-          {cuts.map((c) => {
-            const active = c.id === selectedCutId;
-            return (
-              <div
-                key={c.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => onSelectCut(c.id)}
-                onKeyDown={(e) => {
-                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                    e.preventDefault();
-                    onSelectCut(c.id);
-                  }
-                }}
-                className="studio-btn flex items-center gap-2.5 px-2.5 py-2 rounded-xl border cursor-pointer"
-                style={{
-                  background: active ? "var(--studio-accent-soft)" : "var(--studio-surface)",
-                  borderColor: active ? "var(--studio-accent)" : "var(--studio-border)",
-                  opacity: c.enabled ? 1 : 0.55,
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={c.enabled}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => onUpdateCut(c.id, { enabled: e.target.checked })}
-                  aria-label={t.toggleCut}
-                  className="w-4 h-4 shrink-0"
-                  style={{ accentColor: "var(--studio-accent)" }}
-                />
-                <span className="flex-1 min-w-0 text-xs font-semibold leading-tight break-words" style={{ color: "var(--studio-ink)" }}>
-                  {c.label || `${COPY[lang].cutLabel.zone} #${c.id}`}
-                </span>
-                <span
-                  className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full shrink-0"
-                  style={{ background: "var(--studio-well)", color: "var(--studio-ink-secondary)" }}
-                >
-                  {c.closed_contour ? t.contour : c.radius_mm != null ? `${t.zone} R=${formatNumber(c.radius_mm, 0)}mm` : t.full}
-                </span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRemoveCut(c.id);
-                  }}
-                  aria-label={t.remove}
-                  className="studio-btn p-1 rounded-md shrink-0"
-                  style={{ color: "var(--studio-ink-muted)" }}
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
+        {tool === 'seam' ? <p>{t.drawing}</p> : !cuts.length && <p>{t.empty}</p>}
+        {cuts.length > 0 && <>
+          <div className="si-line si-count">
+            {t.count(cuts.length, cuts.every(c => c.stroke_kind === 'seam'))}
+            <div>
+              {p.hiddenCutIds.length > 0 && <IconButton label={t.showAll} onClick={p.onShowAll}><Eye /></IconButton>}
+              <IconButton label={s.clear} onClick={p.onClearCuts} disabled={busy}><Trash2 /></IconButton>
+            </div>
+          </div>
+          <div className="si-list">
+            {cuts.map(c => {
+              const seam = c.stroke_kind === 'seam';
+              const label = (seam ? seamName(c.label, lang) : c.label) || `${cutLabel.zone} #${c.id}`;
+              const detail = seam ? seamPart(c.label, lang) || `#${c.id}` : c.stroke_kind === 'patch' ? sc.surfacePatch : c.stroke_kind === 'ring' ? sc.ring : c.closed_contour ? s.contour : c.radius_mm != null ? `R ${formatNumber(c.radius_mm, 0)} mm` : s.full;
+              return <div key={c.id} className="si-row" data-active={c.id === p.selectedCutId}>
+                <button className="si-item" aria-pressed={c.id === p.selectedCutId} onClick={() => p.onSelectCut(c.id)}>
+                  {seam ? <Spline /> : <Scan />}<span>{label}</span><small>{c.enabled ? detail : t.off}</small>
                 </button>
-              </div>
-            );
-          })}
+                <Visibility lang={lang} name={label} hidden={p.hiddenCutIds.includes(c.id)} toggle={() => p.onToggleCutVisibility(c.id)} />
+              </div>;
+            })}
+          </div>
+        </>}
+      </section>
+      {selected && <section className="si-selection">
+        <div className="si-line">
+          <label><input type="checkbox" checked={selected.enabled} onChange={e => onUpdateCut(selected.id, { enabled: e.target.checked })} />{t.include}</label>
+          <IconButton label={`${s.remove} ${surface ? seamName(selected.label, lang) : selected.label}`} onClick={() => p.onRemoveCut(selected.id)}><Trash2 /></IconButton>
         </div>
-      )}
-
-      {/* Selected cut editor */}
-      {selected && dec && (
-        <div
-          className="p-3.5 rounded-xl border space-y-4"
-          style={{ background: "var(--studio-well)", borderColor: "var(--studio-border)" }}
-        >
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold block" style={{ color: "var(--studio-ink)" }}>
-                {t.cutOrientation}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setNormal([-selected.normal[0], -selected.normal[1], -selected.normal[2]])
-                }
-                className="studio-btn flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium"
-                style={{
-                  background: "var(--studio-surface)",
-                  borderColor: "var(--studio-border)",
-                  color: "var(--studio-ink)",
-                }}
-              >
-                <ArrowUpDown className="w-3.5 h-3.5" />
-                {t.flip}
-              </button>
-            </div>
-            <div className="font-mono-num text-[11px]" style={label}>
-              {t.originLabel}: {selected.origin.map((v) => formatNumber(v, 1)).join(", ")} mm · {t.tiltLabel}: {dec.tilt}°
-            </div>
-            <p className="text-[10.5px] leading-snug" style={{ color: "var(--studio-ink-muted)" }}>
-              {t.direct3dHint}
-            </p>
-            <div className="grid grid-cols-3 gap-1.5">
-              {chips.map((ch) => {
-                const on = dec.k === AXES[ch.axis].findIndex((v) => v === 1) && dec.tilt === 0;
-                return (
-                  <button
-                    key={ch.axis}
-                    type="button"
-                    onClick={() => setNormal(AXES[ch.axis])}
-                    className="studio-btn min-w-0 px-1.5 py-2 rounded-lg border text-[11px] font-medium leading-tight break-words"
-                    style={{
-                      background: on ? "var(--studio-accent-soft)" : "var(--studio-surface)",
-                      borderColor: on ? "var(--studio-accent)" : "var(--studio-border)",
-                      color: on ? "var(--studio-accent-ink)" : "var(--studio-ink)",
-                    }}
-                  >
-                    {ch.title}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <ToggleSwitch
-            checked={selected.radius_mm != null}
-            onChange={(on) => onUpdateCut(selected.id, { radius_mm: on ? 20 : null })}
-            label={t.zoneOnly}
-          />
-          {!selected.closed_contour && selected.radius_mm != null && (
-            <SliderRow
-              label={t.zoneRadius}
-              valueLabel={`${formatNumber(selected.radius_mm, 0)} mm`}
-              min={8}
-              max={80}
-              step={1}
-              value={Math.min(80, Math.max(8, selected.radius_mm))}
-              onChange={(radius_mm) => onUpdateCut(selected.id, { radius_mm })}
-            />
-          )}
-
-          <div className="space-y-1.5">
-            <span className="text-xs font-medium block" style={label}>
-              {t.jointStyle}
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              {joints.map((j) => {
-                const on = selected.joint === j.id;
-                return (
-                  <button
-                    key={j.id}
-                    type="button"
-                    aria-pressed={on}
-                    onClick={() => onUpdateCut(selected.id, { joint: j.id })}
-                    className="studio-btn min-w-0 p-2.5 rounded-xl border text-left"
-                    style={{
-                      background: on ? "var(--studio-accent-soft)" : "var(--studio-surface)",
-                      borderColor: on ? "var(--studio-accent)" : "var(--studio-border)",
-                    }}
-                  >
-                    <div
-                      className="text-xs font-semibold leading-tight break-words"
-                      style={{ color: on ? "var(--studio-accent-ink)" : "var(--studio-ink)" }}
-                    >
-                      {j.title}
-                    </div>
-                    <div className="text-[10.5px] mt-0.5 leading-snug" style={{ color: "var(--studio-ink-muted)" }}>
-                      {j.desc}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        {surface ? <SeamEditor {...p} cut={selected} blocked={blocked} /> : <PlaneEditor {...p} selected={selected} />}
+      </section>}
+      <section>
+        <h3>{t.joint}</h3>
+        {selected && <label className="si-line">{t.style}
+          <select value={selected.joint} onChange={e => onUpdateCut(selected.id, { joint: e.target.value as CutSpecDto['joint'] })}>
+            <option value="keyed">{s.keyed}</option>
+            <option value="tapered">{s.tapered}</option>
+            {!surface && <option value="dovetail">{s.dovetail}</option>}
+          </select>
+        </label>}
+        <Millimeters label={t.radial} lang={lang} value={params.radial_clear} min={0.1} max={0.45} onChange={radial_clear => onUpdateParams({ radial_clear })} />
+        <Millimeters label={t.axial} lang={lang} value={params.axial_clear} min={0.1} max={0.5} onChange={axial_clear => onUpdateParams({ axial_clear })} />
+        {enabled > 1 && <p>{t.shared}</p>}
+        <ToggleSwitch checked={params.arrange_plate} onChange={arrange_plate => onUpdateParams({ arrange_plate })} label={mode === 'surface' ? t.arrange : s.arrangeParts} />
+      </section>
+      {multicolor && <section>
+        <button className="si-button" disabled={busy} onClick={p.onSplitByColor}><Palette />{s.splitByColor} ({p.colorCount})</button>
+        <label className="si-line">{s.smallPatchPolicy}
+          <select value={p.smallPatchPolicy} onChange={e => p.onChangeSmallPatchPolicy(e.target.value as SmallPatchPolicy)}>
+            <option value="separate_unjointed">{s.separateUnjointed}</option>
+            <option value="merge_adjacent">{s.mergeAdjacent}</option>
+          </select>
+        </label>
+      </section>}
+      <details>
+        <summary>{t.legacy}<ChevronDown /></summary>
+        <div className="si-actions">
+          <button className="si-button" disabled={busy} onClick={() => p.onAutoSuggest(false)}>{t.planar}</button>
+          <button className="si-button" disabled={busy} onClick={p.onAddPlane}><Plus />{s.addPlane}</button>
         </div>
-      )}
-
-      {/* Shared settings */}
-      <div className="space-y-3.5">
-        <SliderRow
-          label={t.radialClear}
-          valueLabel={`${formatNumber(params.radial_clear, 2)} mm`}
-          min={0.1}
-          max={0.45}
-          step={0.01}
-          value={params.radial_clear}
-          onChange={(radial_clear) => onUpdateParams({ radial_clear })}
-        />
-        <SliderRow
-          label={t.axialClear}
-          valueLabel={`${formatNumber(params.axial_clear, 2)} mm`}
-          min={0.1}
-          max={0.5}
-          step={0.01}
-          value={params.axial_clear}
-          onChange={(axial_clear) => onUpdateParams({ axial_clear })}
-        />
-        <div className="space-y-1.5">
-          <span className="text-xs font-medium block" style={label}>
-            {t.smallPatchPolicy}
-          </span>
-          <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg" style={{ background: "var(--studio-well)" }}>
-            {([
-              ["separate_unjointed", t.separateUnjointed],
-              ["merge_adjacent", t.mergeAdjacent],
-            ] as const).map(([id, title]) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={smallPatchPolicy === id}
-                onClick={() => onChangeSmallPatchPolicy(id)}
-                className="studio-btn px-2 py-1.5 rounded-md text-[11px] font-medium leading-tight"
-                style={{
-                  background: smallPatchPolicy === id ? "var(--studio-accent-soft)" : "transparent",
-                  color: smallPatchPolicy === id ? "var(--studio-accent-ink)" : "var(--studio-ink-secondary)",
-                }}
-              >
-                {title}
-              </button>
-            ))}
-          </div>
-        </div>
-        <ToggleSwitch
-          checked={params.arrange_plate}
-          onChange={(arrange_plate) => onUpdateParams({ arrange_plate })}
-          label={t.arrangeParts}
-        />
-      </div>
-
-      <StudioButton
-        variant="primary"
-        className="w-full"
-        disabled={splitting || enabledCount === 0}
-        onClick={onRunMultiSplit}
-      >
-        <Scissors className="w-4 h-4" />
-        {splitting ? t.splitting : t.runSplitN(enabledCount)}
-      </StudioButton>
-
-      {/* Post-split verification strip */}
-      {result && (
-        <div
-          className="p-3.5 rounded-xl border space-y-3"
-          style={{ background: "var(--studio-well)", borderColor: "var(--studio-border)" }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold" style={{ color: "var(--studio-ink)" }}>
-              {result.part_count} {t.partsWord}
-            </span>
-            <span className="font-mono-num text-[11.5px]" style={{ color: "var(--studio-accent-ink)" }}>
-              {result.reports.reduce((n, r) => n + r.joints.length, 0)} {t.jointsPlaced}
-            </span>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            <StatusBadge tone={result.all_watertight ? "ok" : "err"}>
-              {result.all_watertight ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
-              {t.allWatertight}
-            </StatusBadge>
-          </div>
-          <div className="grid grid-cols-2 gap-1.5">
-            {metrics.map((m) => (
-              <div
-                key={m.label}
-                className="px-2.5 py-1.5 rounded-lg border"
-                style={{ background: "var(--studio-surface)", borderColor: "var(--studio-border)" }}
-              >
-                <div className="text-[10.5px] leading-tight" style={{ color: "var(--studio-ink-muted)" }}>
-                  {m.label}
-                </div>
-                <div className="font-mono-num text-xs font-semibold" style={{ color: "var(--studio-ink)" }}>
-                  {m.value == null ? "—" : `${formatNumber(m.value, m.digits)} ${m.unit}`}
-                </div>
-              </div>
-            ))}
-          </div>
-          {result.warnings.length > 0 && (
-            <div
-              className="text-[11.5px] space-y-1 pt-1 border-t"
-              style={{ borderColor: "var(--studio-border)", color: "var(--studio-warn)" }}
-            >
-              {result.warnings.map((w, i) => (
-                <div key={i}>• {w}</div>
-              ))}
-            </div>
-          )}
-          <label className="flex items-center gap-2 text-[12px] cursor-pointer" style={label}>
-            <input
-              type="checkbox"
-              checked={exportSmooth}
-              onChange={(e) => onChangeExportSmooth(e.target.checked)}
-            />
-            {t.exportSmooth}
-          </label>
-          <div className="grid grid-cols-2 gap-2">
-            <StudioButton variant="secondary" onClick={onExport3mf}>
-              <Download className="w-4 h-4" />
-              {t.export3mf}
-            </StudioButton>
-            <StudioButton variant="secondary" onClick={onOpenSolidcraft}>
-              <ExternalLink className="w-4 h-4" />
-              {t.openSolidcraft}
-            </StudioButton>
-          </div>
-        </div>
-      )}
+        <SegmentedControl value={tool} onChange={p.onSetTool} options={[
+          { value: 'orbit', label: s.toolOrbit }, { value: 'pick', label: s.toolPick }, { value: 'brush', label: s.toolBrush },
+        ]} />
+      </details>
+      <details>
+        <summary>{sc.shortcutsCard}<ChevronDown /></summary>
+        {SOLIDCRAFT_SHORTCUTS.map(key => <div key={key.id} className="si-line"><small>{lang === 'vi' ? key.labelVi : key.labelEn}</small><kbd>{key.keys}</kbd></div>)}
+      </details>
     </div>
-  );
-};
+    <footer>
+      {mode === 'mixed' && <p role="alert">{t.mixed}</p>}
+      <button className="si-button si-primary" disabled={blocked} onClick={() => p.onRunMultiSplit()}>
+        {p.splitting ? s.splitting : mode === 'surface' ? t.previewN(enabled + 1) : mode === 'legacy' ? s.runSplitN(enabled) : t.preview}<ArrowRight />
+      </button>
+    </footer>
+  </>;
+}
+
+function SeamEditor(p: SplitTabProps & {cut: CutSpecDto; blocked: boolean}) {
+  const { cut, lang, selectedPointIndex: i, onSelectPoint } = p;
+  const t = splitCopy(lang);
+  const knots = cut.stroke ?? [];
+  const active = i !== null && !!knots[i];
+  const part = seamPart(cut.label, lang);
+  const initial = p.initialStroke;
+  const changed = initial && (initial.length !== knots.length || initial.some((k, j) => k.some((v, axis) => v !== knots[j][axis])));
+  const reset = () => {
+    if (!initial?.length) return;
+    // Recompute the centroid from the original ordered loop, even after insertions or removals.
+    const patch = changeKnot(initial, 0, initial[0]);
+    if (!patch) return;
+    p.onUpdateCut(cut.id, { ...patch, stroke_normals: undefined });
+    onSelectPoint(null);
+  };
+  const remove = () => {
+    if (!active) return;
+    const patch = changeKnot(knots, i, null);
+    if (!patch) return;
+    p.onUpdateCut(cut.id, { ...patch, stroke_normals: cut.stroke_normals?.filter((_, j) => j !== i) });
+    onSelectPoint(null);
+  };
+  return <>
+    <div className="si-line">
+      <h3>{seamName(cut.label, lang)}</h3>
+      <div>
+        <select aria-label={t.point} value={active ? i : ''} onChange={e => onSelectPoint(e.target.value === '' ? null : Number(e.target.value))}>
+          <option value="">{t.point}</option>
+          {knots.map((_, j) => <option key={j} value={j}>{t.point} {j + 1} / {knots.length}</option>)}
+        </select>
+        <IconButton label={t.removePoint} onClick={remove} disabled={!active || knots.length <= 4}><Trash2 /></IconButton>
+        {initial && <IconButton label={t.reset} onClick={reset} disabled={!changed}><RotateCcw /></IconButton>}
+      </div>
+    </div>
+    {p.pointDragMm != null ? <div className="si-line">
+      {t.movePoint}<output className="si-mm">{p.pointDragMm > 0 ? '+' : ''}{splitNumber(p.pointDragMm, lang)} mm</output>
+    </div> : active && !p.hiddenCutIds.includes(cut.id) && cut.enabled && !p.draftActive ? <div title={t.moveHint}>
+      <Millimeters key={`${cut.id}-${i}`} label={t.movePoint} lang={lang} value={0} min={-5} max={5} displacement onChange={p.onMovePoint} />
+    </div> : <p>{t.pointHint}</p>}
+    <button className="si-button" disabled={p.blocked || !cut.enabled} onClick={() => p.onRunMultiSplit(cut.id)}>
+      <Focus />{part ? `${t.isolate} ${lang === 'vi' ? part.toLowerCase() : part}` : t.isolateCut}
+    </button>
+  </>;
+}

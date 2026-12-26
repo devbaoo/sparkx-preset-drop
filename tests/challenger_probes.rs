@@ -1000,14 +1000,30 @@ fn probe_gate2_goku_3part_emblem_alignment_and_smooth_surface() {
     // Base top must include the upward peg above ped.origin.z
     assert!(base_hi.z > ped.origin.z + 3.0, "Base missing upward peg: z_max={}", base_hi.z);
 
-    // Torso must be upright (wider chest near top than waist near bottom, height ~ neck_z - ped_z)
-    let (_, torso_hi) = torso.part.mesh.bbox().unwrap();
+    // The robe rises above the neck plane. Measure the opposing horizontal
+    // cap faces, not the bounding box (which includes the three fold tips).
+    let body = &torso.part.mesh;
     let expected_torso_h = neck.origin.z - ped.origin.z;
-    assert!(
-        (torso_hi.z - expected_torso_h).abs() < 0.1,
-        "Torso height {} != expected {} (protruding peg or flipped?)",
-        torso_hi.z, expected_torso_h
-    );
+    for (z, sign) in [(0., -1.), (expected_torso_h, 1.)] {
+        let area: f32 = body.t.iter().filter_map(|t| {
+            let [a, b, c] = t.map(|i| body.v[i as usize]);
+            [a, b, c].iter().all(|p| (p.z - z).abs() < 1e-3)
+                .then(|| (sign * (b - a).cross(c - a).z).max(0.) * 0.5)
+        }).sum();
+        assert!(area > 20., "Missing torso cap at Z={z} (area {area} mm²)");
+    }
+    // Plate layout translates the upright torso. Recover XY from the unchanged
+    // waist band; all three original fold peaks must still be attached to it.
+    let waist_min = |m: &Mesh, bottom: f32| m.v.iter()
+        .filter(|p| (10.0..20.0).contains(&(p.z - bottom)))
+        .fold(Vec3::splat(f32::MAX), |lo, &p| lo.min(p));
+    let mut shift = waist_min(body, 0.) - waist_min(&main_in.mesh, ped.origin.z);
+    shift.z = -ped.origin.z;
+    assert_eq!(connected_shells(body).len(), 1, "Loose robe fold on torso");
+    for tip in [[106.568, 151.941, 91.917], [158.412, 145.491, 91.076], [166.249, 134.992, 89.301]] {
+        let expected = Vec3::from(tip) + shift;
+        assert!(body.v.iter().any(|p| p.distance(expected) < 0.01), "Missing robe fold at {expected:?}");
+    }
     let waist_w = x_span_in_z_band(&torso.part.mesh, 2.0, 8.0);
     let chest_w = x_span_in_z_band(&torso.part.mesh, 32.0, 42.0);
     eprintln!("  Torso width check: waist(z=2..8)={waist_w:.2} mm, chest(z=32..42)={chest_w:.2} mm");

@@ -1,6 +1,7 @@
 export type Lang = "vi" | "en";
 export type ThemeMode = "light" | "dark";
-export type ViewportTool = "orbit" | "pick" | "brush";
+export type ViewportTool = "orbit" | "pick" | "brush" | "seam";
+export type BrushShape = "auto" | "patch" | "ring";
 export type WorkflowTab ="analyze" | "preset" | "split" | "cost" | "install";
 
 export type Material =
@@ -170,12 +171,12 @@ export interface PreviewPartDto {
   part_index: number;
   explode_dir: [number, number, number];
   triangle_count: number;
-  positions: number[];
+  positions: number[] | Float32Array;
   bbox_min: [number, number, number];
   bbox_max: [number, number, number];
   color_hex?: string | null;
-  vertex_colors?: number[] | null;
-  normals?: number[] | null;
+  vertex_colors?: number[] | Float32Array | null;
+  normals?: number[] | Float32Array | null;
 }
 
 export interface MeshSummaryDto {
@@ -349,6 +350,7 @@ export interface SplitReportDto {
 }
 
 export interface SplitResponseDto {
+  result_id: number;
   report: SplitReportDto;
   part_count: number;
   preview_parts: PreviewPartDto[];
@@ -366,12 +368,16 @@ export interface CutSpecDto {
   chamfer: number;
   min_wall: number;
   enabled: boolean;
-  /** Frontend-only: the painted stroke (CAD coords) this cut came from. The Rust DTO ignores it. */
+  /** Ordered CAD-mm points. Surface seams close implicitly, without repeating the first knot. */
   stroke?: [number, number, number][];
   closed_contour?: boolean;
   allow_unjointed?: boolean;
   stroke_normals?: [number, number, number][];
+  /** Planar cut, local contour patch, or a strict paired surface seam. */
+  stroke_kind?: "ring" | "patch" | "seam";
 }
+
+export type CameraPreset = "iso" | "front" | "back" | "left" | "right" | "top" | "bottom" | "home" | "fit";
 
 export type SmallPatchPolicy = "separate_unjointed" | "merge_adjacent";
 
@@ -386,6 +392,7 @@ export interface ColorSplitRequestDto {
 }
 
 export interface ColorSplitResponseDto {
+  result_id: number;
   part_count: number;
   color_count: number;
   merged_patch_count: number;
@@ -397,6 +404,9 @@ export interface ColorSplitResponseDto {
 }
 
 export interface MultiSplitResponseDto {
+  result_id: number;
+  /** Detached part indices in collision-free insertion order for surface seams. */
+  assembly_order?: number[];
   part_count: number;
   all_watertight: boolean;
   warnings: string[];

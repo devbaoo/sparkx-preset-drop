@@ -1,7 +1,7 @@
 use glam::Vec3;
 use invora_print_studio::{
     analyze_3mf, compute_cost_breakdown, discover_creality_env, discover_slicer,
-    cut_from_stroke, export_and_launch_solidcraft, load_colored_parts, split_by_color, split_multi_ex,
+    cut_from_stroke_classified_parts, export_and_launch_solidcraft, load_colored_parts, split_by_color, split_multi_ex,
     write_3mf_colored, write_stl_binary, ColorPaletteItem, ColorSplitParams, ColorSplitPart, ContourCut, LoadedModelColors,
     MultiCutItem, SmallPatchPolicy, export_next_to_3mf, export_preset_json, filament_catalog,
     find_solidcraft, generate_companion_filament_preset, generate_process_preset,
@@ -9,21 +9,26 @@ use invora_print_studio::{
     reveal_in_explorer, slice_with_cli, split_parts, suggest_cuts, write_3mf, AnalysisReport,
     CalibrationStore, CostBreakdown, CostEstimate, CrealityEnv, CutSpec, GeneratedPresetBundle,
     JointKind, Material, Mesh, MultiSplitPart, PartMesh, PowerSettings, PresetRequest, PriceStore, SlicerBinary, SlicerMetrics, SplitMode,
-    SplitParams, SplitReport, EVN_TARIFF_EFFECTIVE,
+    SplitParams, SplitReport, EVN_TARIFF_EFFECTIVE, MultiSplitResult,
+    arrange_surface_parts, suggest_surface_seams, surface_seam_from_points, SurfaceSeam,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{ipc::Response, State};
+
+mod geometry;
+#[cfg(test)]
+mod surface_tests;
+use geometry::{check_destination, cut_items, prepare_multi, preview_packet, GeometryState, SplitOutput, BED};
 
 struct AppState {
     current_file: Option<PathBuf>,
     is_3mf: bool,
     parts: Vec<PartMesh>,
-    split_out: Vec<PartMesh>,
+    geometry: GeometryState,
     colored_model: Option<LoadedModelColors>,
-    split_out_colors: Option<Vec<(u16, String)>>,
     analysis: Option<AnalysisReport>,
     slicer_metrics: Option<SlicerMetrics>,
     env: CrealityEnv,
@@ -38,9 +43,8 @@ impl Default for AppState {
             current_file: None,
             is_3mf: false,
             parts: Vec::new(),
-            split_out: Vec::new(),
+            geometry: GeometryState::default(),
             colored_model: None,
-            split_out_colors: None,
             analysis: None,
             slicer_metrics: None,
             env: discover_creality_env(),
@@ -224,6 +228,7 @@ pub struct SplitReportDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SplitResponseDto {
+    pub result_id: u64,
     pub report: SplitReportDto,
     pub part_count: usize,
     pub preview_parts: Vec<PreviewPartDto>,
@@ -250,10 +255,15 @@ pub struct CutSpecDto {
     pub allow_unjointed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_normals: Option<Vec<[f32; 3]>>,
+    /// `ring` (plane), `patch` (local contour) or `seam` (strict paired surface seam).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MultiSplitResponseDto {
+    pub result_id: u64,
+    pub assembly_order: Vec<usize>,
     pub part_count: usize,
     pub all_watertight: bool,
     pub warnings: Vec<String>,
@@ -295,6 +305,7 @@ impl From<&CutSpec> for CutSpecDto {
             closed_contour: false,
             allow_unjointed: false,
             stroke_normals: None,
+            stroke_kind: None,
         }
     }
 }
@@ -324,15 +335,16 @@ pub struct ActionOutcomeDto {
 }
 
 fn build_preview_parts(parts: &[PartMesh]) -> Vec<PreviewPartDto> {
-    preview_dtos(parts.iter().map(|p| (p, None)))
+    preview_dtos(parts.iter().map(|p| (p, None)), false)
 }
 
-fn build_multi_preview_parts(parts: &[MultiSplitPart]) -> Vec<PreviewPartDto> {
-    preview_dtos(parts.iter().map(|p| (&p.part, Some(p.explode_dir))))
+fn build_multi_preview_parts(parts: &[MultiSplitPart], full_resolution: bool) -> Vec<PreviewPartDto> {
+    preview_dtos(parts.iter().map(|p| (&p.part, Some(p.explode_dir))), full_resolution)
 }
 
 fn preview_dtos<'a>(
     parts: impl Iterator<Item = (&'a PartMesh, Option<Vec3>)>,
+    full_resolution: bool,
 ) -> Vec<PreviewPartDto> {
     const MAX_TRIS_PER_PART: usize = 160_000;
     parts
@@ -340,7 +352,7 @@ fn preview_dtos<'a>(
         .map(|(part_index, (p, dir))| {
             let total = p.mesh.t.len();
             let decimated;
-            let m = if total > MAX_TRIS_PER_PART {
+            let m = if !full_resolution && total > MAX_TRIS_PER_PART {
                 decimated = p.mesh.decimate_for_preview(MAX_TRIS_PER_PART);
                 &decimated
             } else {
@@ -389,6 +401,7 @@ fn colored_preview_dto(
     tri_colors: &[u16],
     palette: &[ColorPaletteItem],
     fallback_hex: &str,
+    full_resolution: bool,
 ) -> PreviewPartDto {
     use std::borrow::Cow;
     const MAX_TRIS_PER_PART: usize = 160_000;
@@ -396,7 +409,7 @@ fn colored_preview_dto(
     let hex_of = |id: u16| {
         palette.iter().find(|c| c.id == id).map(|c| c.hex.clone()).unwrap_or_else(|| fallback_hex.to_string())
     };
-    let (m, cols): (Cow<Mesh>, Vec<u16>) = if total > MAX_TRIS_PER_PART {
+    let (m, cols): (Cow<Mesh>, Vec<u16>) = if !full_resolution && total > MAX_TRIS_PER_PART {
         if tri_colors.len() == total {
             let (dm, dc) = p.mesh.decimate_for_preview_colored(tri_colors, MAX_TRIS_PER_PART);
             (Cow::Owned(dm), dc)
@@ -456,7 +469,7 @@ fn build_colored_preview_parts(model: &LoadedModelColors) -> Vec<PreviewPartDto>
                 .find(|c| c.id == cp.default_color_id)
                 .map(|c| c.hex.as_str())
                 .unwrap_or("#D8D3C6");
-            colored_preview_dto(&cp.part, i, None, &cp.tri_colors, &model.palette, fb)
+            colored_preview_dto(&cp.part, i, None, &cp.tri_colors, &model.palette, fb, model.parts.len() == 1)
         })
         .collect()
 }
@@ -465,7 +478,7 @@ fn build_split_color_preview_parts(parts: &[ColorSplitPart]) -> Vec<PreviewPartD
     parts
         .iter()
         .enumerate()
-        .map(|(i, p)| colored_preview_dto(&p.part, i, Some(p.explode_dir), &[], &[], &p.color_hex))
+        .map(|(i, p)| colored_preview_dto(&p.part, i, Some(p.explode_dir), &[], &[], &p.color_hex, false))
         .collect()
 }
 
@@ -671,6 +684,20 @@ fn split_report_to_dto(r: &SplitReport) -> SplitReportDto {
     }
 }
 
+fn initial_file(path: Option<PathBuf>) -> Option<String> {
+    let path = path?;
+    let ext = path.extension()?.to_str()?;
+    if !["3mf", "stl", "obj"].iter().any(|e| ext.eq_ignore_ascii_case(e)) || !path.is_file() {
+        return None;
+    }
+    path.into_os_string().into_string().ok()
+}
+
+#[tauri::command]
+fn get_initial_file() -> Option<String> {
+    initial_file(std::env::args_os().nth(1).map(PathBuf::from))
+}
+
 #[tauri::command]
 fn get_environment(state: State<'_, Mutex<AppState>>) -> Result<EnvironmentDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
@@ -703,20 +730,32 @@ fn get_environment(state: State<'_, Mutex<AppState>>) -> Result<EnvironmentDto, 
 
 #[tauri::command]
 async fn load_model(
+    request_id: u64,
     path: String,
     req: PresetRequest,
     power: PowerSettings,
     state: State<'_, Mutex<AppState>>,
-) -> Result<LoadModelResponse, String> {
+) -> Result<Response, String> {
+    let env = {
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.start_load(request_id)?;
+        st.env.clone()
+    };
+    let result = load_geometry(path, req, power, request_id, env, &state).await;
+    if result.is_err() {
+        state.lock().map_err(|_| "State lock poisoned")?.geometry.fail_load(request_id);
+    }
+    result
+}
+
+async fn load_geometry(
+    path: String, req: PresetRequest, power: PowerSettings, request_id: u64,
+    env: CrealityEnv, state: &Mutex<AppState>,
+) -> Result<Response, String> {
     let pb = PathBuf::from(&path);
     if !pb.is_file() {
         return Err(format!("Không tìm thấy file: {path}"));
     }
-    let env = {
-        let st = state.lock().map_err(|_| "State lock poisoned")?;
-        st.env.clone()
-    };
-
     // Run heavy mesh / 3MF analysis off the main thread
     let pb_clone = pb.clone();
     let req_clone = req.clone();
@@ -767,23 +806,23 @@ async fn load_model(
     };
 
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.finish_load(request_id)?;
     st.current_file = Some(pb.clone());
     st.is_3mf = is_3mf;
     st.parts = parts;
     st.colored_model = Some(colored);
-    st.split_out.clear();
-    st.split_out_colors = None;
     st.analysis = analysis.clone();
     st.slicer_metrics = metrics.clone();
 
     let cost = compute_current_cost(&st, &req, &power, None);
+    drop(st);
     let file_name = pb
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("model")
         .to_string();
 
-    Ok(LoadModelResponse {
+    let result = LoadModelResponse {
         file_path: path,
         file_name,
         is_3mf,
@@ -795,7 +834,8 @@ async fn load_model(
         cost,
         preview_parts,
         color_count,
-    })
+    };
+    preview_packet(result, |r| &mut r.preview_parts).map(Response::new)
 }
 
 #[tauri::command]
@@ -881,12 +921,23 @@ fn install_preset_cmd(
 }
 
 #[tauri::command]
+async fn invalidate_split_cmd(request_id: u64, state: State<'_, Mutex<AppState>>) -> Result<(), String> {
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    // A delayed invalidation can safely be ignored if a newer request has already arrived.
+    let _ = st.geometry.invalidate(request_id);
+    Ok(())
+}
+
+#[tauri::command]
 async fn split_model_cmd(
+    model_id: u64,
+    request_id: u64,
     params: SplitRequestDto,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<SplitResponseDto, String> {
     let parts = {
-        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.start_split(model_id, request_id)?;
         if st.parts.is_empty() {
             return Err("Chưa có mô hình nào để cắt khớp.".to_string());
         }
@@ -938,10 +989,10 @@ async fn split_model_cmd(
 
     let part_count = split_out.len();
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.split_out = split_out;
-    st.split_out_colors = None;
+    st.geometry.publish(model_id, request_id, SplitOutput { parts: split_out, colors: None, surface: false })?;
 
     Ok(SplitResponseDto {
+        result_id: request_id,
         report: report_dto,
         part_count,
         preview_parts,
@@ -949,9 +1000,20 @@ async fn split_model_cmd(
 }
 
 #[tauri::command]
-async fn suggest_cuts_cmd(state: State<'_, Mutex<AppState>>) -> Result<Vec<CutSpecDto>, String> {
-    let parts = state.lock().map_err(|_| "State lock poisoned")?.parts.clone();
+async fn suggest_cuts_cmd(
+    surface: bool,
+    model_id: u64,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<Vec<CutSpecDto>, String> {
+    let parts = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.check_model(model_id)?;
+        st.parts.clone()
+    };
     tauri::async_runtime::spawn_blocking(move || {
+        if surface {
+            return suggest_surface_seams(&parts).iter().map(CutSpecDto::from).collect();
+        }
         suggest_cuts(&parts)
             .iter()
             .map(|c| CutSpecDto { allow_unjointed: true, ..CutSpecDto::from(c) })
@@ -963,6 +1025,8 @@ async fn suggest_cuts_cmd(state: State<'_, Mutex<AppState>>) -> Result<Vec<CutSp
 
 #[tauri::command]
 fn stroke_to_cut_cmd(
+    surface: bool,
+    model_id: u64,
     points: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     view_dir: [f32; 3],
@@ -970,57 +1034,55 @@ fn stroke_to_cut_cmd(
     state: State<'_, Mutex<AppState>>,
 ) -> Result<CutSpecDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.check_model(model_id)?;
     let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+    if surface {
+        if closed_contour != Some(true) {
+            return Err("Bấm điểm đầu để khép kín đường tách.".into());
+        }
+        let seam = surface_seam_from_points(&st.parts, &pts)?;
+        return Ok(CutSpecDto::from(&seam));
+    }
     let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
-    let spec = cut_from_stroke(&st.parts, &pts, &nrm, Vec3::from(view_dir))?;
+    let (spec, detected_closed) =
+        cut_from_stroke_classified_parts(&st.parts, &pts, &nrm, Vec3::from(view_dir))?;
+    let is_closed = closed_contour.unwrap_or(detected_closed);
     let mut dto = CutSpecDto::from(&spec);
-    dto.closed_contour = closed_contour.unwrap_or(false);
+    dto.closed_contour = is_closed;
+    dto.stroke_kind = Some(if is_closed { "patch" } else { "ring" }.to_string());
     Ok(dto)
 }
 
 #[tauri::command]
 async fn split_multi_cmd(
+    model_id: u64,
+    request_id: u64,
     cuts: Vec<CutSpecDto>,
     arrange_plate: bool,
     state: State<'_, Mutex<AppState>>,
-) -> Result<MultiSplitResponseDto, String> {
+) -> Result<Response, String> {
     let parts = {
-        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.start_split(model_id, request_id)?;
         if st.parts.is_empty() {
             return Err("Chưa có mô hình nào để cắt khớp.".to_string());
         }
         st.parts.clone()
     };
-    let items: Vec<MultiCutItem> = cuts
-        .into_iter()
-        .filter(|c| c.enabled)
-        .map(|c| {
-            if c.closed_contour && c.stroke.as_ref().is_some_and(|s| s.len() >= 3) {
-                let points = c.stroke.clone().unwrap_or_default().into_iter().map(Vec3::from).collect();
-                let normals = c.stroke_normals.clone().unwrap_or_default().into_iter().map(Vec3::from).collect();
-                MultiCutItem::Contour(ContourCut { spec: CutSpec::from(c), points, normals })
-            } else {
-                let allow_unjointed = c.allow_unjointed;
-                MultiCutItem::Plane { spec: CutSpec::from(c), allow_unjointed }
-            }
-        })
-        .collect();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        split_multi_ex(&parts, &items, arrange_plate, [260.0, 260.0, 255.0])
+    let (surface, items) = cut_items(cuts)?;
+    if surface && parts.len() != 1 {
+        return Err("Đường tách bề mặt yêu cầu một khối liền.".into());
+    }
+    let (packet, output) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let result = split_multi_ex(&parts, &items, arrange_plate && !surface, BED)?;
+        let (dto, output) = prepare_multi(result, surface, arrange_plate, request_id)?;
+        Ok((preview_packet(dto, |r| &mut r.preview_parts)?, output))
     })
     .await
     .map_err(|e| format!("Split task error: {e}"))??;
-
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.split_out = res.parts.iter().map(|p| p.part.clone()).collect();
-    st.split_out_colors = None;
-    Ok(MultiSplitResponseDto {
-        part_count: res.parts.len(),
-        all_watertight: res.all_watertight,
-        warnings: res.warnings,
-        reports: res.reports.iter().map(split_report_to_dto).collect(),
-        preview_parts: build_multi_preview_parts(&res.parts),
-    })
+    st.geometry.publish(model_id, request_id, output)?;
+    Ok(Response::new(packet))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1037,6 +1099,7 @@ pub struct ColorSplitRequestDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ColorSplitResponseDto {
+    pub result_id: u64,
     pub part_count: usize,
     pub color_count: usize,
     pub merged_patch_count: usize,
@@ -1049,11 +1112,14 @@ pub struct ColorSplitResponseDto {
 
 #[tauri::command]
 async fn split_by_color_cmd(
+    model_id: u64,
+    request_id: u64,
     params: ColorSplitRequestDto,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<ColorSplitResponseDto, String> {
     let model = {
-        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.start_split(model_id, request_id)?;
         st.colored_model.clone().ok_or("Chưa có mô hình nào để tách màu.")?
     };
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -1072,10 +1138,8 @@ async fn split_by_color_cmd(
     .await
     .map_err(|e| format!("Split task error: {e}"))??;
 
-    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.split_out = res.parts.iter().map(|p| p.part.clone()).collect();
-    st.split_out_colors = Some(res.parts.iter().map(|p| (p.color_id, p.color_hex.clone())).collect());
-    Ok(ColorSplitResponseDto {
+    let result = ColorSplitResponseDto {
+        result_id: request_id,
         part_count: res.parts.len(),
         color_count: res.color_count,
         merged_patch_count: res.merged_patch_count,
@@ -1084,7 +1148,12 @@ async fn split_by_color_cmd(
         warnings: res.warnings,
         reports: res.reports.iter().map(split_report_to_dto).collect(),
         preview_parts: build_split_color_preview_parts(&res.parts),
-    })
+    };
+    let colors = res.parts.iter().map(|p| (p.color_id, p.color_hex.clone())).collect();
+    let parts = res.parts.into_iter().map(|p| p.part).collect();
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.publish(model_id, request_id, SplitOutput { parts, colors: Some(colors), surface: false })?;
+    Ok(result)
 }
 
 /// Windows-safe file-name fragment for a part name.
@@ -1119,6 +1188,89 @@ mod tests {
     }
 
     #[test]
+    fn source_for_seam_picking_keeps_every_triangle_and_color() {
+        let mut mesh = Mesh::default();
+        for x in 0..=400 {
+            for y in 0..=400 {
+                let i = mesh.v.len() as u32;
+                mesh.v.push(Vec3::new(x as f32, y as f32, 0.0));
+                if x > 0 && y > 0 {
+                    mesh.t.extend([[i-402, i-1, i], [i-402, i, i-401]]);
+                }
+            }
+        }
+        let mut colors = vec![0; mesh.t.len()];
+        colors[0] = 1;
+        let mut preview = build_colored_preview_parts(&LoadedModelColors {
+            palette: vec![],
+            parts: vec![invora_print_studio::ColoredPart {
+                part: PartMesh { name: "grid".into(), mesh },
+                default_color_id: 0, tri_colors: colors,
+            }],
+        });
+        let p = preview.pop().unwrap();
+        assert_eq!(p.positions.len(), 320_000 * 9);
+        assert_eq!(p.vertex_colors.unwrap().len(), 320_000 * 9);
+    }
+
+    #[test]
+    fn stale_outputs_never_replace_or_export_the_current_result() {
+        let mut g = GeometryState::default();
+        g.start_load(1).unwrap();
+        g.finish_load(1).unwrap();
+        g.start_split(1, 2).unwrap();
+        g.start_split(1, 3).unwrap();
+        let output = || SplitOutput { parts: vec![PartMesh { name: "part".into(), mesh: Mesh::default() }], colors: None, surface: true };
+        g.publish(1, 3, output()).unwrap();
+        assert!(g.publish(1, 2, output()).is_err());
+        assert!(g.for_export(2).is_err());
+        assert!(g.for_export(3).is_ok());
+        g.invalidate(4).unwrap();
+        assert!(g.for_export(3).is_err());
+        assert!(g.start_split(1, 2).is_err());
+        g.start_split(1, 5).unwrap();
+        g.start_load(6).unwrap();
+        assert!(g.start_split(1, 7).is_err());
+        g.start_load(7).unwrap();
+        assert!(g.finish_load(6).is_err());
+        g.finish_load(7).unwrap();
+        assert!(g.publish(1, 5, output()).is_err());
+        assert!(g.start_split(1, 8).is_err());
+        assert!(g.for_export(5).is_err());
+    }
+
+    #[test]
+    fn packet_preserves_triangle_positions_normals_and_index_order() {
+        let mesh = Mesh { v: vec![Vec3::ZERO, Vec3::X, Vec3::Y], t: vec![[2,0,1]] };
+        let p = build_preview_parts(&[PartMesh { name: "Thân".into(), mesh }]);
+        let bytes = preview_packet(p, |p| p).unwrap();
+        let floats: Vec<_> = bytes[..72].as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+        assert_eq!(floats, [0.,1.,0., 0.,0.,0., 1.,0.,0., 0.,0.,1., 0.,0.,1., 0.,0.,1.]);
+        let end = bytes.len() - 4;
+        let len = u32::from_le_bytes(bytes[end..].try_into().unwrap()) as usize;
+        assert_eq!(end - len, 72);
+        let metadata: serde_json::Value = serde_json::from_slice(&bytes[72..end]).unwrap();
+        assert_eq!(metadata[0][0]["name"], "Thân");
+        assert_eq!(metadata[1], serde_json::json!([[9, 9, 0]]));
+    }
+
+    #[test]
+    fn initial_file_requires_a_supported_existing_model_path() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(initial_file(None), None);
+        assert_eq!(initial_file(Some(dir.to_path_buf())), None);
+        assert_eq!(initial_file(Some(dir.join("Cargo.toml"))), None);
+        assert_eq!(initial_file(Some(dir.join("missing.3mf"))), None);
+        for ext in ["3mf", "StL", "OBJ"] {
+            let file = std::env::temp_dir().join(format!("Invora mở {}.{ext}", std::process::id()));
+            std::fs::File::create_new(&file).unwrap();
+            let result = initial_file(Some(file.clone()));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(result.as_deref(), file.to_str());
+        }
+    }
+
+    #[test]
     fn part_stems_never_collide() {
         for names in [&["part", "PART_2", "part"][..], &["a&b <one>", ""][..]] {
             let s = stems(names);
@@ -1132,15 +1284,14 @@ mod tests {
 
 #[tauri::command]
 fn export_split_cmd(
+    result_id: u64,
     out_path: Option<String>,
     launch_solidcraft: bool,
     smooth: Option<bool>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<ActionOutcomeDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
-    if st.split_out.is_empty() {
-        return Err("Hãy chạy Cắt mô hình trước khi xuất file.".to_string());
-    }
+    let output = st.geometry.for_export(result_id)?;
     let dest = if let Some(p) = out_path {
         PathBuf::from(p)
     } else if let Some(src) = &st.current_file {
@@ -1152,10 +1303,8 @@ fn export_split_cmd(
     } else {
         std::env::temp_dir().join("invora_split.3mf")
     };
-    let mut parts: Vec<PartMesh> = st.split_out.clone();
-    if smooth.unwrap_or(true) {
-        parts.iter_mut().for_each(|p| p.mesh.smooth_surface(4));
-    }
+    check_destination(st.current_file.as_deref(), &dest)?;
+    let parts = output.export_parts(smooth.unwrap_or(true));
     let refs: Vec<(&str, &Mesh)> = parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
     let is_stl = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
     if is_stl && !launch_solidcraft {
@@ -1163,19 +1312,24 @@ fn export_split_cmd(
         if parts.len() == 1 {
             write_stl_binary(&dest, &parts[0].mesh)?;
         } else {
+            let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+            let mut used = std::collections::HashSet::new();
+            let mut destinations = Vec::with_capacity(parts.len());
+            for (i, p) in parts.iter().enumerate() {
+                let name = unique_part_stem(&p.name, i, &mut used);
+                let path = dir.join(format!("{stem}_{name}.stl"));
+                check_destination(st.current_file.as_deref(), &path)?;
+                destinations.push(path);
+            }
             let mut all = Mesh::default();
-            for p in &parts {
+            for p in parts.iter() {
                 let off = all.v.len() as u32;
                 all.v.extend_from_slice(&p.mesh.v);
                 all.t.extend(p.mesh.t.iter().map(|t| t.map(|i| i + off)));
             }
             write_stl_binary(&dest, &all)?;
-            let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-            let mut used = std::collections::HashSet::new();
-            for (i, p) in parts.iter().enumerate() {
-                let name = unique_part_stem(&p.name, i, &mut used);
-                let path = dir.join(format!("{stem}_{name}.stl"));
+            for (p, path) in parts.iter().zip(destinations) {
                 write_stl_binary(&path, &p.mesh)?;
                 paths.push(path.to_string_lossy().to_string());
             }
@@ -1196,7 +1350,7 @@ fn export_split_cmd(
             paths: vec![outcome.exported_3mf.to_string_lossy().to_string()],
         })
     } else {
-        match &st.split_out_colors {
+        match &output.colors {
             Some(colors) if colors.len() == parts.len() => {
                 let cref: Vec<(&str, &Mesh, u16, &str)> = parts
                     .iter()
@@ -1480,10 +1634,12 @@ pub fn run() {
         .manage(Mutex::new(AppState::default()))
         .invoke_handler(tauri::generate_handler![
             get_environment,
+            get_initial_file,
             load_model,
             generate_preset_cmd,
             export_preset_cmd,
             install_preset_cmd,
+            invalidate_split_cmd,
             split_model_cmd,
             suggest_cuts_cmd,
             stroke_to_cut_cmd,
