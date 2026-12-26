@@ -129,7 +129,7 @@ fn cli_help_and_version_branding() {
     let ver = Command::new(bin()).arg("--version").output().expect("version");
     assert!(ver.status.success());
     let ver_txt = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_txt.contains("invora-studio 0.3.0"));
+    assert!(ver_txt.contains(concat!("invora-studio ", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]
