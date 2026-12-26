@@ -1,4 +1,4 @@
-use super::{StudioState, TabAction};
+use super::{SplitUiMode, StudioState, TabAction};
 use crate::ui::i18n::{tr, Key};
 use crate::ui::theme::*;
 use crate::ui::widgets::{field_row, panel_card, primary_button, secondary_button, status_pill, Tone};
@@ -16,13 +16,30 @@ fn controls(ui: &mut egui::Ui, st: &mut StudioState) -> TabAction {
     panel_card(ui, tr(l, Key::SplitSettings), |ui| {
         ui.spacing_mut().slider_width = 100.0; // label 108 + slider must fit the 340px column
         field_row(ui, tr(l, Key::CutMode), |ui| {
-            ui.selectable_value(&mut st.split_mode_auto, true, tr(l, Key::Auto));
-            ui.selectable_value(&mut st.split_mode_auto, false, tr(l, Key::ManualZ));
+            ui.selectable_value(&mut st.split_mode, SplitUiMode::Auto, tr(l, Key::Auto));
+            ui.selectable_value(&mut st.split_mode, SplitUiMode::ManualZ, tr(l, Key::ManualZ));
+            ui.selectable_value(&mut st.split_mode, SplitUiMode::FreePlane, tr(l, Key::FreePlane));
         });
-        if !st.split_mode_auto {
-            field_row(ui, "Z (mm)", |ui| {
-                ui.add(egui::DragValue::new(&mut st.split_z_mm).range(0.0..=1000.0).speed(0.5).suffix(" mm"));
-            });
+        match st.split_mode {
+            SplitUiMode::Auto => {}
+            SplitUiMode::ManualZ => {
+                field_row(ui, "Z (mm)", |ui| {
+                    ui.add(egui::DragValue::new(&mut st.split_z_mm).range(0.0..=1000.0).speed(0.5).suffix(" mm"));
+                });
+            }
+            SplitUiMode::FreePlane => {
+                field_row(ui, tr(l, Key::OriginPos), |ui| {
+                    for v in st.split_free_origin.iter_mut() {
+                        ui.add(egui::DragValue::new(v).speed(0.5));
+                    }
+                });
+                field_row(ui, tr(l, Key::TiltDeg), |ui| {
+                    for v in st.split_free_tilt.iter_mut() {
+                        ui.add(egui::DragValue::new(v).range(-85.0..=85.0).speed(0.5).suffix("°"));
+                    }
+                });
+                field_row(ui, tr(l, Key::FlipNormal), |ui| ui.checkbox(&mut st.split_free_flip, ""));
+            }
         }
         field_row(ui, tr(l, Key::Joint), |ui| {
             for (k, n) in [(JointKind::TaperedPeg, tr(l, Key::Tapered)), (JointKind::KeyedPeg, tr(l, Key::Keyed)), (JointKind::Dovetail, tr(l, Key::Dovetail))] {
@@ -129,9 +146,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut StudioState) -> TabAction {
         left_ui.set_clip_rect(left_rect);
         right_ui.set_clip_rect(right_rect);
         left_ui.set_max_width(left_w);
-        action = controls(&mut left_ui, st);
-        left_ui.add_space(S12);
-        verification(&mut left_ui, st);
+        action = egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(&mut left_ui, |ui| {
+                let a = controls(ui, st);
+                ui.add_space(S12);
+                verification(ui, st);
+                a
+            })
+            .inner;
         viewport(&mut right_ui, st, right_w, (row_h - 42.0).max(380.0));
     } else {
         action = controls(ui, st);

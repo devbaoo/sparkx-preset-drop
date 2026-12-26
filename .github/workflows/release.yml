@@ -28,7 +28,7 @@ jobs:
           npm run build
       - name: Build app
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --features tauri/custom-protocol
       - uses: softprops/action-gh-release@v2
         with:
           files: src-tauri/target/release/invora-print-studio.exe

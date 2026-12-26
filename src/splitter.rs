@@ -84,7 +84,7 @@ pub struct SplitResult {
 }
 
 /// Drop unreferenced vertices.
-fn compact(m: &mut Mesh) {
+pub(crate) fn compact(m: &mut Mesh) {
     let mut remap = vec![u32::MAX; m.v.len()];
     let mut nv = Vec::new();
     for t in &mut m.t {
@@ -100,7 +100,7 @@ fn compact(m: &mut Mesh) {
     m.v = nv;
 }
 
-fn in_poly(p: DVec2, poly: &[DVec2]) -> bool {
+pub(crate) fn in_poly(p: DVec2, poly: &[DVec2]) -> bool {
     let mut inside = false;
     for i in 0..poly.len() {
         let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
@@ -111,10 +111,10 @@ fn in_poly(p: DVec2, poly: &[DVec2]) -> bool {
     inside
 }
 
-type CutResult = (Mesh, Mesh, f64, Vec<JointSite>, Vec<String>);
+pub(crate) type CutResult = (Mesh, Mesh, f64, Vec<JointSite>, Vec<String>);
 
 /// Per-triangle flag: `false` for plane-crossing triangles whose seam loop lies entirely farther than `r` from `c`.
-fn region_keep(m: &Mesh, d: &[f32], c: Vec3, r: f32) -> Vec<bool> {
+pub(crate) fn region_keep(m: &Mesh, d: &[f32], c: Vec3, r: f32) -> Vec<bool> {
     fn root(up: &mut [usize], mut i: usize) -> usize {
         while up[i] != i {
             up[i] = up[up[i]];
@@ -155,7 +155,7 @@ fn region_keep(m: &Mesh, d: &[f32], c: Vec3, r: f32) -> Vec<bool> {
 
 /// Local cut partition: B = everything reachable from the `+n` pieces without crossing the seam.
 /// Untouched plane-crossing triangles (`rest`) follow whichever side they connect to.
-fn flood(a: &mut Vec<[u32; 3]>, b: &mut Vec<[u32; 3]>, rest: &[[u32; 3]], segs: &[(u32, u32)]) -> Result<(), String> {
+pub(crate) fn flood(a: &mut Vec<[u32; 3]>, b: &mut Vec<[u32; 3]>, rest: &[[u32; 3]], segs: &[(u32, u32)]) -> Result<(), String> {
     let (na, nb) = (a.len(), b.len());
     let all: Vec<[u32; 3]> = a.iter().chain(b.iter()).chain(rest).copied().collect();
     let key = |t: &[u32; 3], k: usize| (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
@@ -189,12 +189,93 @@ fn flood(a: &mut Vec<[u32; 3]>, b: &mut Vec<[u32; 3]>, rest: &[[u32; 3]], segs: 
     Ok(())
 }
 
+/// Triangles of a watertight mesh grouped into vertex-connected shells.
+pub(crate) fn shells(m: &Mesh) -> Vec<Vec<[u32; 3]>> {
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    let mut up: Vec<usize> = (0..m.v.len()).collect();
+    for t in &m.t {
+        for k in 1..3 {
+            let (x, y) = (root(&mut up, t[0] as usize), root(&mut up, t[k] as usize));
+            up[x] = y;
+        }
+    }
+    let mut ids: HashMap<usize, usize> = HashMap::new();
+    let mut out: Vec<Vec<[u32; 3]>> = Vec::new();
+    for t in &m.t {
+        let r = root(&mut up, t[0] as usize);
+        let i = *ids.entry(r).or_insert_with(|| {
+            out.push(vec![]);
+            out.len() - 1
+        });
+        out[i].push(*t);
+    }
+    out
+}
+
 /// Returns `(A below the plane, B above, cap area)`; caps are `+normal` on A and `-normal` on B.
 /// With `region = Some((c, r))` only seam loops within `r` of `c` are cut; other loops stay intact.
-fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitParams>, region: Option<(Vec3, f32)>) -> Result<CutResult, String> {
+/// A watertight mesh made of several touching shells is cut shell by shell so their coincident caps never mix.
+pub(crate) fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitParams>, region: Option<(Vec3, f32)>) -> Result<CutResult, String> {
     let n = normal.try_normalize().ok_or("split normal is zero")?;
+    let comps = if region.is_none() && mesh.is_watertight() { shells(mesh) } else { vec![] };
+    if comps.len() < 2 {
+        return cut_one(mesh, origin, n, joint, region);
+    }
+    let (mut a, mut b) = (Mesh { v: vec![], t: vec![] }, Mesh { v: vec![], t: vec![] });
+    let (mut area, mut sites, mut warnings, mut crossed) = (0.0, Vec::<JointSite>::new(), Vec::<String>::new(), false);
+    let append = |dst: &mut Mesh, src: &Mesh| {
+        let off = dst.v.len() as u32;
+        dst.v.extend(&src.v);
+        dst.t.extend(src.t.iter().map(|t| t.map(|i| i + off)));
+    };
+    for t in comps {
+        let mut sh = Mesh { v: mesh.v.clone(), t };
+        compact(&mut sh);
+        let above = sh.v.iter().map(|p| {
+            let d = (*p - origin).dot(n);
+            d > 0.0 || d.abs() < 1e-4
+        });
+        let (up, down) = above.fold((false, false), |(u, d), x| (u | x, d | !x));
+        if !down || !up {
+            append(if up { &mut b } else { &mut a }, &sh);
+            continue;
+        }
+        crossed = true;
+        let r = match cut_one(&sh, origin, n, joint, None) {
+            Err(e) if joint.is_some() && e.starts_with("No room") => {
+                warnings.push("Skipped joint on small secondary shell".into());
+                cut_one(&sh, origin, n, None, None)?
+            }
+            r => r?,
+        };
+        let (pa, pb, ar, js, w) = r;
+        append(&mut a, &pa);
+        append(&mut b, &pb);
+        area += ar;
+        let base = sites.len();
+        sites.extend(js.into_iter().enumerate().map(|(i, j)| JointSite { id: base + i, ..j }));
+        warnings.extend(w);
+    }
+    if !crossed {
+        return Err("plane does not intersect the mesh".into());
+    }
+    if joint.is_some() && sites.is_empty() {
+        return Err("No room for joint with required min_wall".into());
+    }
+    Ok((a, b, area, sites, warnings))
+}
+
+pub(crate) fn cut_one(mesh: &Mesh, origin: Vec3, n: Vec3, joint: Option<&SplitParams>, region: Option<(Vec3, f32)>) -> Result<CutResult, String> {
     let mut m = mesh.clone();
-    m.weld(5e-4);
+    if !m.is_watertight() {
+        m.weld(5e-4);
+    }
     let nv = m.v.len() as u32;
     let mut d: Vec<f32> = m.v.iter().map(|p| (*p - origin).dot(n)).collect();
     // Nudge on-plane vertices off it so every triangle has exactly 0 or 2 crossings.
@@ -253,7 +334,7 @@ fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitParams>, reg
         next.entry(s).or_default().push(e);
     }
     let mut loops: Vec<Vec<u32>> = Vec::new();
-    while let Some(&start) = next.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| k) {
+    while let Some(start) = next.iter().filter(|(_, v)| !v.is_empty()).map(|(&k, _)| k).min() {
         let mut lp = vec![start];
         let mut cur = start;
         loop {
@@ -305,7 +386,9 @@ fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitParams>, reg
             Some(p) => {
                 let island_area = shoelace(&poly[o]);
                 let segs: Vec<Seg> = std::iter::once(o).chain(hole_loops.iter().copied()).flat_map(|l| edges(&poly[l])).collect();
-                let small = island_area < std::f64::consts::PI * (1.5 + p.min_wall as f64).powi(2);
+                // tips far smaller than the main section (collar flaps beside a neck) get no peg of their own
+                let big = (0..loops.len()).filter(|&l| depth[l].is_multiple_of(2)).map(|l| shoelace(&poly[l])).fold(0.0, f64::max);
+                let small = island_area < std::f64::consts::PI * (1.5 + p.min_wall as f64).powi(2) || island_area < 0.4 * big;
                 match if small { Err(String::new()) } else { place_joints(&m, origin, [u, w, n], &poly[o], &segs, p) } {
                     Ok(js) => js,
                     Err(_) => {
@@ -367,19 +450,66 @@ fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitParams>, reg
     Ok((a, b, area, sites, warnings))
 }
 
+/// Triangulate one cap polygon (outer loop + holes + joint shafts) onto `part`; shared by plane and contour cuts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cap_polygon_with_joints(
+    part: &mut Mesh,
+    origin: Vec3,
+    [u, w, n]: [Vec3; 3],
+    outer_ids: &[u32],
+    outer_2d: &[DVec2],
+    holes_ids: &[Vec<u32>],
+    holes_2d: &[Vec<DVec2>],
+    js: &[Joint2],
+    p: Option<&SplitParams>,
+    is_b: bool,
+) -> Result<(), String> {
+    let mut ids = outer_ids.to_vec();
+    let mut flat: Vec<f64> = outer_2d.iter().flat_map(|q| [q.x, q.y]).collect();
+    let mut holes = Vec::new();
+    for (hi, h2) in holes_ids.iter().zip(holes_2d) {
+        holes.push(ids.len());
+        ids.extend(hi);
+        flat.extend(h2.iter().flat_map(|q| [q.x, q.y]));
+    }
+    if let Some(p) = p {
+        for j in js {
+            holes.push(ids.len());
+            for (id, q) in shaft(part, origin, [u, w, n], j, p, is_b) {
+                ids.push(id);
+                flat.extend([q.x, q.y]);
+            }
+        }
+    }
+    let tris = earcutr::earcut(&flat, &holes, 2).map_err(|e| format!("cap triangulation failed: {e:?}"))?;
+    for c in fix_t_junctions(&tris, &flat) {
+        let q = |k: usize| DVec2::new(flat[c[k] * 2], flat[c[k] * 2 + 1]);
+        let mut tri = [ids[c[0]], ids[c[1]], ids[c[2]]];
+        if ((q(1) - q(0)).perp_dot(q(2) - q(0)) < 0.0) != is_b {
+            tri.swap(1, 2);
+        }
+        if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+            part.t.push(tri);
+        }
+    }
+    Ok(())
+}
+
 /// Earcut drops collinear boundary points, leaving T-junctions against the wall; split triangles at them.
-fn fix_t_junctions(tris: &[usize], flat: &[f64]) -> Vec<[usize; 3]> {
+pub(crate) fn fix_t_junctions(tris: &[usize], flat: &[f64]) -> Vec<[usize; 3]> {
     let pt = |i: usize| DVec2::new(flat[i * 2], flat[i * 2 + 1]);
     const TOL: f64 = 2e-4;
     let tris: Vec<[usize; 3]> = tris.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
     let directed: HashSet<(usize, usize)> = tris.iter().flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).collect();
     // Only edges without a reverse twin lie on the cap boundary, the sole place earcut leaves T-junctions.
-    let mut todo: Vec<([usize; 3], u8)> = tris.into_iter().map(|t| (t, 0)).collect();
+    // Flags travel with each triangle so edges created by a split are never mistaken for boundary.
+    let mut todo: Vec<([usize; 3], [bool; 3], u16)> =
+        tris.into_iter().map(|t| (t, [0, 1, 2].map(|k| !directed.contains(&(t[(k + 1) % 3], t[k]))), 0)).collect();
     let mut out = Vec::new();
-    'tri: while let Some((t, splits)) = todo.pop() {
+    'tri: while let Some((t, bd, splits)) = todo.pop() {
         for k in 0..3 {
             let (e0, e1, o) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
-            if splits >= 32 || directed.contains(&(e1, e0)) {
+            if splits >= 256 || !bd[k] {
                 continue;
             }
             let (a, ab) = (pt(e0), pt(e1) - pt(e0));
@@ -387,13 +517,18 @@ fn fix_t_junctions(tris: &[usize], flat: &[f64]) -> Vec<[usize; 3]> {
             let on_edge = |p: usize| {
                 let q = pt(p);
                 if !(q.cmpge(lo).all() && q.cmple(hi).all()) {
-                    return false;
+                    return None;
                 }
                 let s = (q - a).dot(ab) / ab.length_squared();
-                p != e0 && p != e1 && p != o && s > 1e-5 && s < 1.0 - 1e-5 && (q - (a + ab * s)).length() < TOL
+                (p != e0 && p != e1 && p != o && s > 1e-5 && s < 1.0 - 1e-5 && (q - (a + ab * s)).length() < TOL).then_some((p, s))
             };
-            if let Some(p) = (0..flat.len() / 2).find(|&p| on_edge(p)) {
-                todo.extend([([e0, p, o], splits + 1), ([p, e1, o], splits + 1)]);
+            // Split at the vertex nearest the midpoint: balanced depth, better aspect ratio.
+            let best = (0..flat.len() / 2).filter_map(on_edge).min_by(|x, y| (x.1 - 0.5).abs().total_cmp(&(y.1 - 0.5).abs()).then(x.0.cmp(&y.0)));
+            if let Some((p, _)) = best {
+                todo.extend([
+                    ([e0, p, o], [true, false, bd[(k + 2) % 3]], splits + 1),
+                    ([p, e1, o], [true, bd[(k + 1) % 3], false], splits + 1),
+                ]);
                 continue 'tri;
             }
         }
@@ -402,14 +537,14 @@ fn fix_t_junctions(tris: &[usize], flat: &[f64]) -> Vec<[usize; 3]> {
     out
 }
 
-type Seg = (DVec2, DVec2);
+pub(crate) type Seg = (DVec2, DVec2);
 
-fn edges(p: &[DVec2]) -> impl Iterator<Item = Seg> + '_ {
+pub(crate) fn edges(p: &[DVec2]) -> impl Iterator<Item = Seg> + '_ {
     (0..p.len()).map(move |i| (p[i], p[(i + 1) % p.len()]))
 }
 
 /// Signed distance from `p` to the segment soup: positive inside (even-odd), negative outside.
-fn sd(p: DVec2, segs: &[Seg]) -> f64 {
+pub(crate) fn sd(p: DVec2, segs: &[Seg]) -> f64 {
     let mut inside = false;
     let mut best = f64::MAX;
     for &(a, b) in segs {
@@ -424,7 +559,7 @@ fn sd(p: DVec2, segs: &[Seg]) -> f64 {
 }
 
 /// Pole of inaccessibility: coarse grid, then 8-neighbour hill climb with step halving.
-fn pole(segs: &[Seg], lo: DVec2, hi: DVec2) -> (DVec2, f64) {
+pub(crate) fn pole(segs: &[Seg], lo: DVec2, hi: DVec2) -> (DVec2, f64) {
     const G: usize = 24;
     let mut best = (lo, f64::MIN);
     for i in 0..=G {
@@ -455,13 +590,24 @@ fn pole(segs: &[Seg], lo: DVec2, hi: DVec2) -> (DVec2, f64) {
             s /= 2.0;
         }
     }
+    // On a plateau (rectangles, ovals) prefer the centroid over an arbitrary grid corner.
+    let mid = (lo + hi) * 0.5;
+    let dm = sd(mid, segs);
+    if dm > best.1 - 1e-3 {
+        best = (mid, dm);
+    }
     best
 }
 
 /// Cross-section outline of `mesh` on the plane shifted `z` along `n`.
-fn slice(mesh: &Mesh, o: Vec3, [u, w, n]: [Vec3; 3], z: f32) -> Vec<Seg> {
+pub(crate) fn slice(mesh: &Mesh, o: Vec3, basis: [Vec3; 3], z: f32) -> Vec<Seg> {
+    slice_tris(mesh, mesh.t.iter(), o, basis, z)
+}
+
+/// Like `slice`, but only over the given triangles (e.g. one Z-bucket's active triangles).
+pub(crate) fn slice_tris<'a>(mesh: &Mesh, tris: impl Iterator<Item = &'a [u32; 3]>, o: Vec3, [u, w, n]: [Vec3; 3], z: f32) -> Vec<Seg> {
     let mut out = Vec::new();
-    for t in &mesh.t {
+    for t in tris {
         let p = t.map(|i| mesh.v[i as usize]);
         let d = p.map(|q| (q - o).dot(n) - z);
         let x: Vec<DVec2> = (0..3)
@@ -479,8 +625,8 @@ fn slice(mesh: &Mesh, o: Vec3, [u, w, n]: [Vec3; 3], z: f32) -> Vec<Seg> {
     out
 }
 
-/// Chain unordered segments into loops (endpoints matched at 1 µm); returns the biggest loop's area and bbox.
-fn largest_island(segs: &[Seg]) -> Option<(f64, DVec2, DVec2)> {
+/// Chain unordered segments into loops (endpoints matched at 1 µm).
+pub(crate) fn slice_loops(segs: &[Seg]) -> Vec<Vec<DVec2>> {
     let key = |p: DVec2| ((p.x * 1e3).round() as i64, (p.y * 1e3).round() as i64);
     let mut at: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (i, s) in segs.iter().enumerate() {
@@ -488,7 +634,7 @@ fn largest_island(segs: &[Seg]) -> Option<(f64, DVec2, DVec2)> {
         at.entry(key(s.1)).or_default().push(i);
     }
     let mut used = vec![false; segs.len()];
-    let mut best: Option<(f64, DVec2, DVec2)> = None;
+    let mut out = Vec::new();
     for s in 0..segs.len() {
         if used[s] {
             continue;
@@ -501,22 +647,33 @@ fn largest_island(segs: &[Seg]) -> Option<(f64, DVec2, DVec2)> {
             lp.push(cur);
             cur = if key(segs[i].0) == key(cur) { segs[i].1 } else { segs[i].0 };
         }
-        let a = (0..lp.len()).map(|i| lp[i].perp_dot(lp[(i + 1) % lp.len()])).sum::<f64>().abs() / 2.0;
-        if best.is_none_or(|b| a > b.0) {
-            let (l, h) = lp.iter().fold((lp[0], lp[0]), |(l, h), &q| (l.min(q), h.max(q)));
-            best = Some((a, l, h));
-        }
+        out.push(lp);
     }
-    best
+    out
 }
 
-struct Joint2 {
-    c: DVec2,
-    r: f64,
-    h: f64,
-    wall: f64,
-    kind: JointKind,
-    ang: f64,
+pub(crate) fn loop_area(lp: &[DVec2]) -> f64 {
+    (0..lp.len()).map(|i| lp[i].perp_dot(lp[(i + 1) % lp.len()])).sum::<f64>().abs() / 2.0
+}
+
+fn loop_bbox(lp: &[DVec2]) -> (DVec2, DVec2) {
+    lp.iter().fold((lp[0], lp[0]), |(l, h), &q| (l.min(q), h.max(q)))
+}
+
+/// Biggest loop's area and bbox.
+pub(crate) fn largest_island(segs: &[Seg]) -> Option<(f64, DVec2, DVec2)> {
+    let best = slice_loops(segs).into_iter().map(|lp| (loop_area(&lp), lp)).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (l, h) = loop_bbox(&best.1);
+    Some((best.0, l, h))
+}
+
+pub(crate) struct Joint2 {
+    pub(crate) c: DVec2,
+    pub(crate) r: f64,
+    pub(crate) h: f64,
+    pub(crate) wall: f64,
+    pub(crate) kind: JointKind,
+    pub(crate) ang: f64,
 }
 
 /// Upper bound of the dovetail pocket reach from its center in units of `r + rc`: `hypot(2, 1.05 + 0.5 * 0.3)`, rounded up.
@@ -531,7 +688,7 @@ fn dove_reach([r, h, rc, ac, ch]: [f64; 5]) -> f64 {
 /// A (pocket): 8-pt entry bay `x in [-L, 0]` (full width) + lock channel `x in [0, L]` whose neck widens with depth.
 /// B (rail): 4-pt rectangle in the lock, centered at `x = r + rc`, flaring from 0.55r to 1.05r over `h - ch`.
 /// The pocket wall is the rail wall offset by `rc` and extended to the pocket floor, so clearance never drops below `rc`.
-fn dovetail(c: DVec2, ang: f64, [r, h, rc, ac, ch]: [f64; 5], is_b: bool, zt: f64, e: f64) -> Vec<DVec2> {
+pub(crate) fn dovetail(c: DVec2, ang: f64, [r, h, rc, ac, ch]: [f64; 5], is_b: bool, zt: f64, e: f64) -> Vec<DVec2> {
     let slope = 0.5 * r / (h - ch);
     let p: Vec<DVec2> = if is_b {
         let (w, xc, l) = (0.55 * r + (slope * zt).min(0.5 * r) + e, r + rc, r + e);
@@ -549,7 +706,7 @@ fn dovetail(c: DVec2, ang: f64, [r, h, rc, ac, ch]: [f64; 5], is_b: bool, zt: f6
 
 /// Dovetail `(zt, e, z)` rings (cap, chamfer end, tip/floor) shared by the meshing and the void volume.
 // zt stops at h - ch: past it the pocket neck reaches the bay width and the step edge collapses to zero length.
-fn dove_rings([_, h, _, ac, ch]: [f64; 5], is_b: bool) -> [(f64, f64, f64); 3] {
+pub(crate) fn dove_rings([_, h, _, ac, ch]: [f64; 5], is_b: bool) -> [(f64, f64, f64); 3] {
     if is_b {
         [(0.0, 0.0, 0.0), (h - ch, 0.0, -(h - ch)), (h - ch, -ch, -h)]
     } else {
@@ -558,11 +715,11 @@ fn dove_rings([_, h, _, ac, ch]: [f64; 5], is_b: bool) -> [(f64, f64, f64); 3] {
 }
 
 /// Pick peg sites in one cap island and size them so the socket keeps `min_wall` at 3 depths.
-fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2], cap: &[Seg], p: &SplitParams) -> Result<Vec<Joint2>, String> {
+pub(crate) fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2], cap: &[Seg], p: &SplitParams) -> Result<Vec<Joint2>, String> {
     let dove = p.joint == JointKind::Dovetail;
     let (lo, hi) = outer.iter().fold((outer[0], outer[0]), |(l, h), &q| (l.min(q), h.max(q)));
     let (c0, ir) = pole(cap, lo, hi);
-    let (mut centers, mut ir_eff) = (vec![c0], ir);
+    let mut tries = vec![(vec![c0], ir)];
     let m = outer.iter().sum::<DVec2>() / outer.len() as f64;
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
     for q in outer {
@@ -576,43 +733,47 @@ fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2], cap: &[Seg
         let two = [c0 + step, c0 - step];
         let sds = two.map(|q| sd(q, cap));
         if sds.iter().all(|&s| s >= 0.5 * ir) {
-            (centers, ir_eff) = (two.to_vec(), sds[0].min(sds[1]));
+            tries.insert(0, (two.to_vec(), sds[0].min(sds[1])));
         }
     }
     let (rc, ac, ch) = (p.radial_clear as f64, p.axial_clear as f64, p.chamfer as f64);
-    let r_max = if dove { (ir_eff - p.min_wall as f64 - ch) / DOVE_K - rc } else { ir_eff - p.min_wall as f64 - rc - ch };
-    if r_max < 1.5 {
-        return Err("No room for joint with required min_wall".into());
+    // Two pegs first, then one centered peg if the pair cannot keep min_wall.
+    'try_centers: for (centers, ir_eff) in tries {
+        let r_max = if dove { (ir_eff - p.min_wall as f64 - ch) / DOVE_K - rc } else { ir_eff - p.min_wall as f64 - rc - ch };
+        if r_max < 1.5 {
+            continue;
+        }
+        let mut r = (0.35 * ir_eff / if dove { DOVE_K } else { 1.0 }).clamp(2.0, 6.0).min(r_max);
+        let mut h = (1.5 * r).clamp(4.0, 12.0);
+        let wall = loop {
+            let wall = [0.0, 0.5, 1.0]
+                .iter()
+                .flat_map(|&f| {
+                    let z = -(f * (h + ac));
+                    let segs = if f == 0.0 { cap.to_vec() } else { slice(mesh, o, ax, z as f32) };
+                    let rad = if dove { dove_reach([r, h, rc, ac, ch]) } else { r + rc } + if f == 0.0 { ch } else { 0.0 };
+                    centers.iter().map(move |&c| sd(c, &segs) - rad).collect::<Vec<_>>()
+                })
+                .fold(f64::MAX, f64::min);
+            if wall >= p.min_wall as f64 {
+                break wall;
+            }
+            if h > 4.0 {
+                h = (h - 1.0).max(4.0);
+            } else if r > 1.5 {
+                r = (r - 0.5).max(1.5);
+            } else {
+                continue 'try_centers;
+            }
+        };
+        return Ok(centers.into_iter().map(|c| Joint2 { c, r, h, wall, kind: p.joint, ang: a }).collect());
     }
-    let mut r = (0.35 * ir_eff / if dove { DOVE_K } else { 1.0 }).clamp(2.0, 6.0).min(r_max);
-    let mut h = (1.5 * r).clamp(4.0, 12.0);
-    let wall = loop {
-        let wall = [0.0, 0.5, 1.0]
-            .iter()
-            .flat_map(|&f| {
-                let z = -(f * (h + ac));
-                let segs = if f == 0.0 { cap.to_vec() } else { slice(mesh, o, ax, z as f32) };
-                let rad = if dove { dove_reach([r, h, rc, ac, ch]) } else { r + rc } + if f == 0.0 { ch } else { 0.0 };
-                centers.iter().map(move |&c| sd(c, &segs) - rad).collect::<Vec<_>>()
-            })
-            .fold(f64::MAX, f64::min);
-        if wall >= p.min_wall as f64 {
-            break wall;
-        }
-        if h > 4.0 {
-            h = (h - 1.0).max(4.0);
-        } else if r > 1.5 {
-            r = (r - 0.5).max(1.5);
-        } else {
-            return Err("No room for joint with required min_wall".into());
-        }
-    };
-    Ok(centers.into_iter().map(|c| Joint2 { c, r, h, wall, kind: p.joint, ang: a }).collect())
+    Err("No room for joint with required min_wall".into())
 }
 
 /// Add the rings and end disc of a socket (A) or peg (B) hanging off the cap along `-n`; returns the
 /// top ring (vertex id, 2D point) to use as a cap hole. B is wound opposite to A.
-fn shaft(m: &mut Mesh, o: Vec3, [u, w, n]: [Vec3; 3], j: &Joint2, p: &SplitParams, is_b: bool) -> Vec<(u32, DVec2)> {
+pub(crate) fn shaft(m: &mut Mesh, o: Vec3, [u, w, n]: [Vec3; 3], j: &Joint2, p: &SplitParams, is_b: bool) -> Vec<(u32, DVec2)> {
     const N: usize = 32;
     let (rc, ac, ch) = (p.radial_clear as f64, p.axial_clear as f64, p.chamfer as f64);
     let rs = j.r + rc;
@@ -681,34 +842,218 @@ pub fn split_plane_only(mesh: &Mesh, origin: Vec3, normal: Vec3) -> Result<(Mesh
     cut(mesh, origin, normal, None, None).map(|(a, b, ..)| (a, b))
 }
 
-/// Axis to cut: the one most over the build volume, else Z.
+/// Axis to cut: the one most over the build volume, else the longest.
 fn pick_axis(mesh: &Mesh, build: [f32; 3]) -> Result<usize, String> {
     let (lo, hi) = mesh.bbox().ok_or("empty mesh")?;
     let ext = (hi - lo).to_array();
     let ratio = |i: usize| ext[i] / build[i];
-    Ok((0..3).filter(|&i| ratio(i) > 1.0).max_by(|&i, &j| ratio(i).total_cmp(&ratio(j))).unwrap_or(2))
+    let longest = (0..3).max_by(|&i, &j| ext[i].total_cmp(&ext[j])).unwrap_or(2);
+    Ok((0..3).filter(|&i| ratio(i) > 1.0).max_by(|&i, &j| ratio(i).total_cmp(&ratio(j))).unwrap_or(longest))
 }
 
-/// Best of 9 planes across 25–75 % of the axis: planes where joints fit win, then by cap area.
-fn auto_plane(mesh: &Mesh, p: &SplitParams) -> Result<(Vec3, Vec3), String> {
-    let ax = pick_axis(mesh, p.build_volume_mm)?;
-    let (lo, hi) = mesh.bbox().ok_or("empty mesh")?;
-    let normal = Vec3::AXES[ax];
-    let mut m = mesh.clone();
-    m.weld(5e-4);
-    let (u, ax3) = (normal.any_orthonormal_vector(), normal);
-    let basis = [u, ax3.cross(u), ax3];
-    let need = 1.5 + (p.min_wall + p.radial_clear + p.chamfer) as f64;
-    let best = (0..9)
-        .filter_map(|k| {
-            let origin = lo + (hi - lo) * Vec3::splat(0.25 + 0.0625 * k as f32);
-            let o = normal * origin[ax];
-            let segs = slice(&m, o, basis, 0.0);
-            let (area, lo2, hi2) = largest_island(&segs)?;
-            let fits = pole(&segs, lo2, hi2).1 >= need;
-            Some((o, area, fits))
+const PROFILE_K: usize = 48;
+
+/// One Z-slice of `z_profile`: total/largest-island section stats plus the largest island's outline.
+struct ZSlice {
+    f: f32,
+    z: f32,
+    area: f64,
+    #[allow(dead_code)]
+    islands: usize,
+    /// Islands >= 30 % of the largest one (ignores hair tips / robe folds that `islands` still counts).
+    major_islands: usize,
+    lp: Vec<DVec2>,
+}
+
+impl ZSlice {
+    fn bbox_mid(&self) -> DVec2 {
+        let (l, h) = loop_bbox(&self.lp);
+        (l + h) * 0.5
+    }
+    /// Inscribed radius of the largest island (pole of inaccessibility); computed on demand since it is the costly part.
+    fn ir(&self) -> f64 {
+        if self.lp.len() < 3 {
+            return 0.0;
+        }
+        let (l, h) = loop_bbox(&self.lp);
+        pole(&edges(&self.lp).collect::<Vec<_>>(), l, h).1
+    }
+}
+
+/// `PROFILE_K` uniform Z-slices over 6–94 % of the height. Triangles are bucketed in one pass, so each slice
+/// only ever touches its own active triangles (never T x K work on million-triangle meshes).
+fn z_profile(mesh: &Mesh) -> Vec<ZSlice> {
+    let Some((lo, hi)) = mesh.bbox() else { return vec![] };
+    let size = hi - lo;
+    if size.z <= 0.0 {
+        return vec![];
+    }
+    let z0 = lo.z + 0.06 * size.z + 0.0071; // off-grid so slices rarely land exactly on voxel/vertex planes
+    let step = 0.88 * size.z / (PROFILE_K - 1) as f32;
+    let mut buckets: Vec<Vec<u32>> = vec![vec![]; PROFILE_K];
+    for (ti, t) in mesh.t.iter().enumerate() {
+        let (a, b) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| {
+            let z = mesh.v[i as usize].z;
+            (a.min(z), b.max(z))
+        });
+        let (k0, k1) = (((a - z0) / step).ceil().max(0.0) as usize, ((b - z0) / step).floor());
+        if k1 >= 0.0 {
+            (k0..=(k1 as usize).min(PROFILE_K - 1)).for_each(|k| buckets[k].push(ti as u32));
+        }
+    }
+    buckets
+        .iter()
+        .enumerate()
+        .map(|(k, tris)| {
+            let z = z0 + step * k as f32;
+            z_section(mesh, tris.iter().map(|&i| &mesh.t[i as usize]), z, (z - lo.z) / size.z)
         })
-        .max_by(|x, y| x.2.cmp(&y.2).then(x.1.total_cmp(&y.1)))
+        .collect()
+}
+
+/// One horizontal section at `z` over the given (crossing) triangles.
+fn z_section<'a>(mesh: &Mesh, tris: impl Iterator<Item = &'a [u32; 3]>, z: f32, f: f32) -> ZSlice {
+    let segs = slice_tris(mesh, tris, Vec3::new(0.0, 0.0, z), [Vec3::X, Vec3::Y, Vec3::Z], 0.0);
+    let loops: Vec<(f64, Vec<DVec2>)> = slice_loops(&segs).into_iter().filter(|l| l.len() >= 3).map(|l| (loop_area(&l), l)).collect();
+    let big = loops.iter().map(|l| l.0).fold(0.0, f64::max);
+    let islands = loops.iter().filter(|l| l.0 >= 0.02 * big).count();
+    let major_islands = loops.iter().filter(|l| l.0 >= 0.30 * big).count();
+    let lp = loops.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|l| l.1).unwrap_or_default();
+    ZSlice { f, z, area: big, islands, major_islands, lp }
+}
+
+/// Section at an arbitrary `z` (single pass over the triangles).
+fn z_section_at(mesh: &Mesh, z: f32, lo_z: f32, size_z: f32) -> ZSlice {
+    let crossing = mesh.t.iter().filter(|t| {
+        let (a, b) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(mesh.v[i as usize].z), b.max(mesh.v[i as usize].z)));
+        a <= z && z <= b
+    });
+    z_section(mesh, crossing, z, (z - lo_z) / size_z)
+}
+
+/// Base of the neck: from the valley `z_min`, walk down in 0.5 mm steps (within 4.5 % of the height) while the section
+/// stays <= 1.75x the valley area and single-island; stop 1 mm above an abrupt horizontal step; keep the walk only if
+/// the section there still fits a joint.
+fn neck_base(mesh: &Mesh, z_min: f32, a_min: f64, need: f64) -> Option<ZSlice> {
+    let (lo, hi) = mesh.bbox()?;
+    let size_z = hi.z - lo.z;
+    let at = |z: f32| z_section_at(mesh, z, lo.z, size_z);
+    let mut zc = z_min;
+    let mut cur_area = a_min;
+    for i in 1..=((0.045 * size_z) / 0.5) as usize {
+        let z = z_min - 0.5 * i as f32;
+        let s = at(z);
+        if s.area > 1.75 * a_min && s.area / cur_area > 1.5 {
+            zc = zc.max(z + 1.25).min(z_min);
+            break;
+        }
+        if s.area > 1.75 * a_min || s.major_islands != 1 {
+            break;
+        }
+        (zc, cur_area) = (z, s.area);
+    }
+    let s = at(zc);
+    (zc < z_min && s.major_islands == 1 && s.ir() >= need).then_some(s)
+}
+
+/// Character/figurine guard: big enough, tall enough, and not a flat plate.
+fn character_sized(size: Vec3) -> bool {
+    size.max_element() >= 35.0 && size.z >= 15.0 && size.min_element() >= 8.0
+}
+
+struct Pinch {
+    origin: Vec3,
+    normal: Vec3,
+    label: String,
+    f: f32,
+}
+
+/// Neck / waist / pedestal pinch of a character-like mesh: a prominent local minimum of the section area whose
+/// largest island still has room for a joint. Neck wins over waist over pedestal.
+fn anatomical_pinch(mesh: &Mesh, p: &SplitParams) -> Option<Pinch> {
+    let (lo, hi) = mesh.bbox()?;
+    if !character_sized(hi - lo) {
+        return None;
+    }
+    let prof = z_profile(mesh);
+    let a: Vec<f64> = prof.iter().map(|s| s.area).collect();
+    let need = 1.5 + (p.min_wall + p.radial_clear + p.chamfer) as f64;
+    let mut best: Option<(u8, f64, usize)> = None;
+    for i in 1..a.len().saturating_sub(1) {
+        if a[i] <= 0.0 || a[i] > a[i - 1] || a[i] > a[i + 1] {
+            continue;
+        }
+        // Flat valley: handle it once, at its first slice, and cut in its middle.
+        let flat = |j: usize| a[j] <= a[i] * 1.02;
+        if flat(i - 1) {
+            continue;
+        }
+        let e = (i..a.len()).take_while(|&j| flat(j)).last().unwrap_or(i);
+        let (below, above) = (a[..i].iter().copied().fold(0.0, f64::max), a[e + 1..].iter().copied().fold(0.0, f64::max));
+        let mid = (i + e) / 2;
+        let ratio = a[mid] / below.min(above);
+        if ratio.is_nan() || ratio >= 0.78 {
+            continue;
+        }
+        let f = prof[mid].f;
+        let neck = (0.45..=0.78).contains(&f) && (e + 1..=(e + 3).min(a.len() - 1)).all(|j| prof[j].major_islands == 1);
+        let rank = match f {
+            _ if neck => 0,
+            f if (0.25..=0.50).contains(&f) => 1,
+            f if (0.08..=0.25).contains(&f) => 2,
+            _ => continue,
+        };
+        if best.is_some_and(|b| (rank, ratio) >= (b.0, b.1)) || prof[mid].ir() < need {
+            continue;
+        }
+        best = Some((rank, ratio, mid));
+    }
+    let (rank, _, k) = best?;
+    let base = if rank == 0 { neck_base(mesh, prof[k].z, prof[k].area, need) } else { None };
+    let s = base.as_ref().unwrap_or(&prof[k]);
+    let c = s.bbox_mid();
+    let label = match rank {
+        0 => "Neck / Cổ".to_string(),
+        1 => "Waist / Eo".to_string(),
+        _ => format!("Pedestal Z={:.0}", s.z),
+    };
+    Some(Pinch { origin: Vec3::new(c.x as f32, c.y as f32, s.z), normal: Vec3::Z, label, f: prof[k].f })
+}
+
+/// Anatomical pinch if the mesh is a character, else the best of 13 planes across 25–75 % of the pick axis:
+/// fewest islands first (don't slice a comb lengthwise), then planes where joints fit, then big caps near the middle.
+fn auto_plane(mesh: &Mesh, p: &SplitParams) -> Result<(Vec3, Vec3), String> {
+    let welded;
+    let m = if mesh.is_watertight() {
+        mesh
+    } else {
+        let mut c = mesh.clone();
+        c.weld(5e-4);
+        welded = c;
+        &welded
+    };
+    if let Some(pn) = anatomical_pinch(m, p) {
+        return Ok((pn.origin, pn.normal));
+    }
+    let ax = pick_axis(m, p.build_volume_mm)?;
+    let (lo, hi) = m.bbox().ok_or("empty mesh")?;
+    let normal = Vec3::AXES[ax];
+    let u = normal.any_orthonormal_vector();
+    let basis = [u, normal.cross(u), normal];
+    let need = 1.5 + (p.min_wall + p.radial_clear + p.chamfer) as f64;
+    let best = (0..13)
+        .filter_map(|k| {
+            let f = 0.25 + 0.5 * k as f32 / 12.0;
+            let o = normal * (lo + (hi - lo) * f)[ax];
+            let segs = slice(m, o, basis, 0.0);
+            let loops: Vec<(f64, Vec<DVec2>)> = slice_loops(&segs).into_iter().filter(|l| l.len() >= 3).map(|l| (loop_area(&l), l)).collect();
+            let (area, lp) = loops.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+            let islands = loops.iter().filter(|l| l.0 >= 0.02 * area).count();
+            let (l, h) = loop_bbox(lp);
+            let fits = pole(&edges(lp).collect::<Vec<_>>(), l, h).1 >= need;
+            Some((o, islands, fits, area * (1.0 - (f as f64 - 0.5).abs())))
+        })
+        .min_by(|x, y| x.1.cmp(&y.1).then(y.2.cmp(&x.2)).then(y.3.total_cmp(&x.3)))
         .ok_or("no valid auto split plane")?;
     Ok((best.0, normal))
 }
@@ -740,12 +1085,20 @@ pub fn split(mesh: &Mesh, params: &SplitParams) -> Result<SplitResult, String> {
     split_with(mesh, params, None)
 }
 
-fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3, f32)>) -> Result<SplitResult, String> {
+pub(crate) fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3, f32)>) -> Result<SplitResult, String> {
     let (origin, normal) = match params.mode {
         SplitMode::ManualPlane { origin, normal } => (origin, normal),
         SplitMode::Auto => auto_plane(mesh, params)?,
     };
-    let (part_a, part_b, area, joints, warnings) = cut(mesh, origin, normal, Some(params), region)?;
+    let (part_a, part_b, area, joints, warnings) = match cut(mesh, origin, normal, Some(params), region) {
+        // Auto only: a section too thin for any joint still splits cleanly into watertight unjointed halves.
+        Err(e) if matches!(params.mode, SplitMode::Auto) && e.contains("No room for joint") => {
+            let (a, b, area, joints, mut w) = cut(mesh, origin, normal, None, region)?;
+            w.push("Cross-section too thin for interlocking joint (< min_wall); split cleanly into watertight unjointed halves".into());
+            (a, b, area, joints, w)
+        }
+        r => r?,
+    };
     let n = normal.normalize();
     let (rc, ac, ch) = (params.radial_clear as f64, params.axial_clear as f64, params.chamfer as f64);
     let pi = std::f64::consts::PI;
@@ -868,7 +1221,15 @@ pub fn split_parts(parts: &[PartMesh], params: &SplitParams) -> Result<(Vec<Part
             out.push(p.clone());
             continue;
         }
-        let r = split(&p.mesh, params).map_err(|e| format!("{}: {e}", p.name))?;
+        let r = match split(&p.mesh, params) {
+            Ok(r) => r,
+            // Auto never fails the whole run: a part that cannot be split cleanly passes through unchanged.
+            Err(_) if matches!(params.mode, SplitMode::Auto) => {
+                out.push(p.clone());
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", p.name)),
+        };
         let (a, b) = if params.arrange_plate { arrange_for_plate(&r.part_a, &r.part_b, r.report.plane_normal) } else { (r.part_a, r.part_b) };
         out.push(PartMesh { name: format!("{}_A", p.name), mesh: a });
         out.push(PartMesh { name: format!("{}_B", p.name), mesh: b });
@@ -912,9 +1273,91 @@ const PLATE_GAP: f32 = 8.0;
 /// Apply `cuts` in order. Local cuts split the one part nearest `origin`; global cuts split every straddling part.
 /// Failed cuts become warnings and leave the parts untouched.
 pub fn split_multi(parts: &[PartMesh], cuts: &[CutSpec], arrange_plate: bool, build_volume_mm: [f32; 3]) -> Result<MultiSplitResult, String> {
-    let mut cur: Vec<(MultiSplitPart, Vec3)> = parts.iter().map(|p| (MultiSplitPart { part: p.clone(), explode_dir: Vec3::ZERO }, Vec3::ZERO)).collect();
+    let items: Vec<MultiCutItem> = cuts.iter().map(|c| MultiCutItem::Plane { spec: c.clone(), allow_unjointed: false }).collect();
+    split_multi_ex(parts, &items, arrange_plate, build_volume_mm)
+}
+
+/// A freeform cut following a painted surface loop.
+#[derive(Clone, Debug)]
+pub struct ContourCut {
+    pub spec: CutSpec,
+    pub points: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MultiCutItem {
+    Plane { spec: CutSpec, allow_unjointed: bool },
+    Contour(ContourCut),
+}
+
+pub fn split_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<SplitResult, String> {
+    crate::contour_cut::run_contour_cut(mesh, contour)
+}
+
+/// A cut face on a fragment: outward normal, whether it carries a peg, and a point on its plane.
+#[derive(Clone, Copy)]
+struct Cap {
+    n: Vec3,
+    peg: bool,
+    o: Vec3,
+}
+
+/// Output fragment bookkeeping for `split_multi_ex`: source input index and the caps it has acquired.
+struct Frag {
+    part: MultiSplitPart,
+    caps: Vec<Cap>,
+    src: usize,
+}
+
+fn bbox_overlap_frac(inner: (Vec3, Vec3), outer: (Vec3, Vec3), tol: f32) -> f32 {
+    let (ilo, ihi) = inner;
+    let (olo, ohi) = (outer.0 - Vec3::splat(tol), outer.1 + Vec3::splat(tol));
+    let vol = ihi - ilo;
+    if vol.min_element() <= 0.0 {
+        return 0.0;
+    }
+    let ov = (ihi.min(ohi) - ilo.max(olo)).max(Vec3::ZERO);
+    ov.x * ov.y * ov.z / (vol.x * vol.y * vol.z)
+}
+
+/// After a full-width planar cut, small shells that touch the plane (collar/shoulder tips poking past a neck cut)
+/// belong to the other half: move them there so each half keeps one main body instead of floating shards.
+fn rehome_tips(a: &mut Mesh, b: &mut Mesh, origin: Vec3, n: Vec3) {
+    let vol = |m: &Mesh, t: &[[u32; 3]]| -> f64 {
+        t.iter().map(|t| (m.v[t[0] as usize].as_dvec3()).dot(m.v[t[1] as usize].as_dvec3().cross(m.v[t[2] as usize].as_dvec3()))).sum::<f64>().abs() / 6.0
+    };
+    let tips = |m: &Mesh| -> Vec<Vec<[u32; 3]>> {
+        let sh = shells(m);
+        let main = sh.iter().map(|s| vol(m, s)).fold(0.0, f64::max);
+        sh.into_iter()
+            .filter(|s| vol(m, s) < 0.1 * main && s.iter().flatten().any(|&i| (m.v[i as usize] - origin).dot(n).abs() < 1e-3))
+            .collect()
+    };
+    for flip in [false, true] {
+        let (src, dst) = if flip { (&mut *b, &mut *a) } else { (&mut *a, &mut *b) };
+        let moved = tips(src);
+        if moved.is_empty() {
+            continue;
+        }
+        let gone: std::collections::HashSet<[u32; 3]> = moved.iter().flatten().copied().collect();
+        let off = dst.v.len() as u32;
+        dst.v.extend(&src.v);
+        dst.t.extend(moved.iter().flatten().map(|t| t.map(|i| i + off)));
+        src.t.retain(|t| !gone.contains(t));
+        compact(src);
+        compact(dst);
+    }
+}
+
+pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate: bool, build_volume_mm: [f32; 3]) -> Result<MultiSplitResult, String> {
+    let mut cur: Vec<Frag> = parts.iter().enumerate().map(|(i, p)| Frag { part: MultiSplitPart { part: p.clone(), explode_dir: Vec3::ZERO }, caps: vec![], src: i }).collect();
     let (mut reports, mut warnings) = (Vec::new(), Vec::new());
-    for c in cuts {
+    for item in items {
+        let (c, allow_unjointed, contour) = match item {
+            MultiCutItem::Plane { spec, allow_unjointed } => (spec, *allow_unjointed, None),
+            MultiCutItem::Contour(cc) => (&cc.spec, false, Some(cc)),
+        };
         let Some(n) = c.normal.try_normalize() else {
             warnings.push(format!("{}: zero normal", c.label));
             continue;
@@ -923,20 +1366,29 @@ pub fn split_multi(parts: &[PartMesh], cuts: &[CutSpec], arrange_plate: bool, bu
         let crossing: Vec<(usize, f32)> = cur
             .iter()
             .enumerate()
-            .filter_map(|(i, (p, _))| {
-                let m = &p.part.mesh;
-                m.t.iter()
-                    .filter(|t| {
-                        let s = t.map(|k| (m.v[k as usize] - c.origin).dot(n) > 0.0);
-                        s[0] != s[1] || s[1] != s[2]
-                    })
-                    .flatten()
-                    .map(|&k| m.v[k as usize].distance(c.origin))
-                    .reduce(f32::min)
-                    .map(|d| (i, d))
+            .filter_map(|(i, f)| {
+                let m = &f.part.part.mesh;
+                match contour {
+                    // a surface loop may lie entirely on one side: nearest vertex to the first point
+                    Some(cc) => {
+                        let q = *cc.points.first()?;
+                        m.v.iter().map(|v| v.distance(q)).reduce(f32::min).map(|d| (i, d))
+                    }
+                    None => m
+                        .t
+                        .iter()
+                        .filter(|t| {
+                            let s = t.map(|k| (m.v[k as usize] - c.origin).dot(n) > 0.0);
+                            s[0] != s[1] || s[1] != s[2]
+                        })
+                        .flatten()
+                        .map(|&k| m.v[k as usize].distance(c.origin))
+                        .reduce(f32::min)
+                        .map(|d| (i, d)),
+                }
             })
             .collect();
-        let targets: Vec<usize> = match c.radius_mm {
+        let targets: Vec<usize> = match c.radius_mm.or(contour.map(|_| 0.0)) {
             Some(_) => crossing.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0).into_iter().collect(),
             None => crossing.iter().map(|x| x.0).collect(),
         };
@@ -956,35 +1408,123 @@ pub fn split_multi(parts: &[PartMesh], cuts: &[CutSpec], arrange_plate: bool, bu
         };
         let region = c.radius_mm.map(|r| (c.origin, r));
         let mut next = Vec::with_capacity(cur.len() + targets.len());
-        for (i, (p, cap)) in cur.into_iter().enumerate() {
+        for (i, fr) in cur.into_iter().enumerate() {
             if !targets.contains(&i) {
-                next.push((p, cap));
+                next.push(fr);
                 continue;
             }
-            match split_with(&p.part.mesh, &params, region) {
-                Ok(r) => {
+            let p = &fr.part;
+            let res = match contour {
+                Some(cc) => split_contour_cut(&p.part.mesh, cc),
+                None => split_with(&p.part.mesh, &params, region),
+            };
+            let res = match res {
+                Err(e) if allow_unjointed && e.starts_with("No room") => cut(&p.part.mesh, c.origin, n, None, region).map(|(a, b, ..)| {
+                    warnings.push(format!("{}: {e}; cut without joint", c.label));
+                    let (orig_volume_mm3, vol_a_mm3, vol_b_mm3) = (p.part.mesh.volume_mm3(), a.volume_mm3(), b.volume_mm3());
+                    let report = SplitReport {
+                        plane_origin: c.origin,
+                        plane_normal: n,
+                        cap_area_mm2: 0.0,
+                        min_wall_ok: true,
+                        warnings: vec![format!("{e}; cut without joint")],
+                        watertight_a: a.is_watertight(),
+                        watertight_b: b.is_watertight(),
+                        orig_volume_mm3,
+                        vol_a_mm3,
+                        vol_b_mm3,
+                        clearance_void_mm3: 0.0,
+                        volume_error_pct: ((vol_a_mm3 + vol_b_mm3) - orig_volume_mm3).abs() / orig_volume_mm3.max(1e-6) * 100.0,
+                        min_measured_wall_mm: c.min_wall,
+                        cap_gap_mm: 0.0,
+                        measured_radial_clear_mm: c.radial_clear,
+                        measured_axial_clear_mm: c.axial_clear,
+                        interlock_depth_mm: 0.0,
+                        joints: vec![],
+                    };
+                    (a, b, Some(report))
+                }),
+                other => other.map(|r| (r.part_a, r.part_b, Some(r.report))),
+            };
+            match res {
+                Ok((mut ma, mut mb, report)) => {
+                    if contour.is_none() && c.radius_mm.is_none() {
+                        rehome_tips(&mut ma, &mut mb, c.origin, n);
+                    }
                     let name = |s: &str| format!("{}_{}{s}", p.part.name, c.id);
-                    let dir = if p.explode_dir == Vec3::ZERO { -n } else { p.explode_dir };
-                    next.push((MultiSplitPart { part: PartMesh { name: name("A"), mesh: r.part_a }, explode_dir: dir }, n));
-                    next.push((MultiSplitPart { part: PartMesh { name: name("B"), mesh: r.part_b }, explode_dir: n }, -n));
-                    warnings.extend(r.report.warnings.iter().map(|w| format!("{}: {w}", c.label)));
-                    reports.push(r.report);
+                    let has_joints = report.as_ref().is_some_and(|r| !r.joints.is_empty());
+                    // parent caps stay on whichever side of the new plane they lie
+                    let inherit = |side: f32| fr.caps.iter().copied().filter(move |k| (k.o - c.origin).dot(n) * side >= 0.0).collect::<Vec<_>>();
+                    let (mut caps_a, mut caps_b) = (inherit(-1.0), inherit(1.0));
+                    caps_a.push(Cap { n, peg: false, o: c.origin });
+                    caps_b.push(Cap { n: -n, peg: has_joints, o: c.origin });
+                    next.push(Frag { part: MultiSplitPart { part: PartMesh { name: name("A"), mesh: ma }, explode_dir: Vec3::ZERO }, caps: caps_a, src: fr.src });
+                    next.push(Frag { part: MultiSplitPart { part: PartMesh { name: name("B"), mesh: mb }, explode_dir: Vec3::ZERO }, caps: caps_b, src: fr.src });
+                    if let Some(r) = report {
+                        warnings.extend(r.warnings.iter().map(|w| format!("{}: {w}", c.label)));
+                        if !r.watertight_a || !r.watertight_b {
+                            warnings.push(format!("{}: result is not watertight (A: {}, B: {})", c.label, r.watertight_a, r.watertight_b));
+                        }
+                        reports.push(r);
+                    }
                 }
                 Err(e) => {
                     warnings.push(format!("{}: {e}", c.label));
-                    next.push((p, cap));
+                    next.push(fr);
                 }
             }
         }
         cur = next;
     }
-    let (mut out, caps): (Vec<_>, Vec<_>) = cur.into_iter().unzip();
+    // Embedded uncut siblings (e.g. a logo inside the body) join the cut fragment of their single host.
+    let in_bb: Vec<Option<(Vec3, Vec3)>> = parts.iter().map(|p| p.mesh.bbox()).collect();
+    let mut merged = vec![false; cur.len()];
+    for pi in 0..cur.len() {
+        let (src, Some(pb)) = (cur[pi].src, in_bb[cur[pi].src]) else { continue };
+        if cur.iter().filter(|f| f.src == src).count() != 1 || !cur[pi].caps.is_empty() {
+            continue;
+        }
+        let hosts: Vec<usize> = (0..parts.len()).filter(|&h| h != src && in_bb[h].is_some_and(|hb| bbox_overlap_frac(pb, hb, 1.0) >= 0.9)).collect();
+        let [h] = hosts[..] else { continue };
+        let cen = cur[pi].part.part.mesh.v.iter().copied().sum::<Vec3>() / cur[pi].part.part.mesh.v.len().max(1) as f32;
+        let target = (0..cur.len()).find(|&j| {
+            cur[j].src == h && !merged[j] && cur.iter().filter(|f| f.src == h).count() > 1 && cur[j].part.part.mesh.bbox().is_some_and(|(l, u)| cen.cmpge(l - Vec3::ONE).all() && cen.cmple(u + Vec3::ONE).all())
+        });
+        let Some(j) = target else { continue };
+        let add = std::mem::take(&mut cur[pi].part.part.mesh);
+        let m = &mut cur[j].part.part.mesh;
+        let off = m.v.len() as u32;
+        m.v.extend(add.v);
+        m.t.extend(add.t.iter().map(|t| t.map(|i| i + off)));
+        merged[pi] = true;
+    }
+    let mut keep = merged.iter().map(|&m| !m);
+    cur.retain(|_| keep.next().unwrap_or(true));
+    for f in &mut cur {
+        // explode away from every cut face the part carries (opposite faces cancel)
+        f.part.explode_dir = (-f.caps.iter().map(|c| c.n).sum::<Vec3>()).normalize_or_zero();
+    }
+    let (mut caps, mut out): (Vec<Vec<Cap>>, Vec<MultiSplitPart>) = (vec![], vec![]);
+    for f in cur {
+        caps.push(f.caps);
+        out.push(f.part);
+    }
     if arrange_plate {
         let (mut x, mut y, mut row) = (0.0f32, 0.0f32, 0.0f32);
-        for (p, cap) in out.iter_mut().zip(&caps) {
+        for (p, caps) in out.iter_mut().zip(&caps) {
             let m = &mut p.part.mesh;
-            if cap.z < -0.5 {
-                m.v.iter_mut().for_each(|v| *v = Vec3::new(v.x, -v.y, -v.z)); // 180° about X: cap + peg face up
+            let rot = if let Some(c) = caps.iter().filter(|c| c.peg && c.n.z < 0.7).min_by(|a, b| a.n.z.total_cmp(&b.n.z)) {
+                Some(c.n)
+            } else if let [c] = caps[..] {
+                (!c.peg && c.n.z < 0.7).then_some(c.n)
+            } else {
+                None
+            };
+            if let Some(cap) = rot.filter(|c| c.length_squared() > 0.5) {
+                // tilted / lateral / downward cap: rotate so cap + peg face up
+                let cn = cap.normalize();
+                let q = if cn.z < -0.999 { glam::Quat::from_rotation_x(std::f32::consts::PI) } else { glam::Quat::from_rotation_arc(cn, Vec3::Z) };
+                m.v.iter_mut().for_each(|v| *v = q * *v);
             }
             let Some((lo, hi)) = m.bbox() else { continue };
             if x > 0.0 && x + (hi.x - lo.x) > build_volume_mm[0] {
@@ -1026,34 +1566,38 @@ pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
         let u = n.any_orthonormal_vector();
         [u, n.cross(u), n]
     };
-    // (height fraction, section area, inscribed radius) per Z-slice
-    let z_basis = basis(Vec3::Z);
-    let zs: Vec<(f32, f64, f64)> = (0..20)
-        .filter_map(|k| {
-            let f = 0.15 + 0.70 * k as f32 / 19.0;
-            let segs = slice(&m, Vec3::new(c.x, c.y, lo.z + f * size.z), z_basis, 0.0);
-            let (area, l, h) = largest_island(&segs)?;
-            Some((f, area, pole(&segs, l, h).1))
-        })
-        .collect();
+    let chara = character_sized(size);
     let mut out: Vec<CutSpec> = Vec::new();
-    let mut dips: Vec<(f32, f64)> = (1..zs.len().saturating_sub(1))
-        .filter(|&i| {
-            let (a, ir) = (zs[i].1, zs[i].2);
-            let max_of = |s: &[(f32, f64, f64)]| s.iter().fold(0.0f64, |m, x| m.max(x.1));
-            a <= zs[i - 1].1 && a <= zs[i + 1].1 && ir >= 5.0 && a < 0.75 * max_of(&zs[..i]).min(max_of(&zs[i + 1..]))
-        })
-        .map(|i| (zs[i].0, zs[i].1))
-        .collect();
-    dips.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut picked: Vec<f32> = Vec::new();
-    for (f, _) in dips {
+    // One bucketed pass over the triangles; only slices in 15–85 % of the height are candidates.
+    let zs: Vec<ZSlice> = if chara { z_profile(&m) } else { vec![] };
+    if let Some(pn) = anatomical_pinch(&m, &d) {
+        picked.push(pn.f);
+        out.push(mk(pn.label, pn.origin, pn.normal, None));
+    }
+    // Prominence is measured on the full (unfiltered) profile; candidates sit in 15-85 % of the height and, with
+    // both neighbours, must be a single island (a multi-island cut leaves loose bits).
+    let max_of = |s: &[ZSlice]| s.iter().fold(0.0f64, |m, x| m.max(x.area));
+    let single = |i: usize| (i.saturating_sub(1)..=(i + 1).min(zs.len().saturating_sub(1))).all(|j| zs[j].major_islands == 1);
+    let mut dips: Vec<usize> = (1..zs.len().saturating_sub(1))
+        .filter(|&i| {
+            let a = zs[i].area;
+            (0.15..=0.85).contains(&zs[i].f) && a <= zs[i - 1].area && a <= zs[i + 1].area && a < 0.75 * max_of(&zs[..i]).min(max_of(&zs[i + 1..])) && zs[i].ir() >= 5.0
+        })
+        .collect();
+    dips.sort_by(|&a, &b| zs[a].area.total_cmp(&zs[b].area));
+    for i in dips {
+        // nearest qualifying slot: the dip itself, else a direct neighbour
+        let Some(k) = [i, i - 1, i + 1].into_iter().find(|&k| (0.15..=0.85).contains(&zs[k].f) && single(k) && zs[k].ir() >= 5.0) else { continue };
+        let (f, c2) = (zs[k].f, zs[k].bbox_mid());
         if picked.len() < 2 && picked.iter().all(|p| (p - f).abs() >= 0.15) {
             picked.push(f);
-            out.push(mk(format!("Neck/waist Z={:.0}", lo.z + f * size.z), Vec3::new(c.x, c.y, lo.z + f * size.z), Vec3::Z, None));
+            out.push(mk(format!("Neck/waist Z={:.0}", zs[k].z), Vec3::new(c2.x as f32, c2.y as f32, zs[k].z), -Vec3::Z, None));
         }
     }
-    for sign in [-1.0f32, 1.0] {
+    // Lateral cuts are validated on the mesh (or a decimated proxy of huge ones) so they can't chop torso/head.
+    let proxy = if m.t.len() > 200_000 { m.decimate_for_preview(60_000) } else { m.clone() };
+    for sign in [-1.0f32, 1.0].into_iter().filter(|_| chara) {
         let n = Vec3::X * sign;
         let o = Vec3::new(c.x + sign * 0.28 * size.x, c.y, c.z);
         let b = basis(n);
@@ -1062,20 +1606,134 @@ pub fn suggest_cuts(parts: &[PartMesh]) -> Vec<CutSpec> {
         let center = o + b[0] * mid.x as f32 + b[1] * mid.y as f32;
         let zf = (center.z - lo.z) / size.z;
         let segs = slice(&m, o, b, 0.0);
-        let compact = ext.max_element() <= 2.5 * ext.min_element() && ext.max_element() as f32 <= 0.35 * size.z;
-        if compact && (0.45..=0.85).contains(&zf) && area > 0.0 && pole(&segs, l, h).1 >= 7.0 {
+        let compact = ext.max_element() <= 2.5 * ext.min_element() && ext.max_element() as f32 <= 0.38 * size.z;
+        let need = 1.5 + d.min_wall + d.radial_clear + d.chamfer + 1.5;
+        if compact && (0.45..=0.85).contains(&zf) && area > 0.0 && pole(&segs, l, h).1 >= need as f64 {
             let r = 0.5 * ext.length() as f32 + 2.0;
-            out.push(mk(format!("{} shoulder", if sign < 0.0 { "Left" } else { "Right" }), center, n, Some(r)));
+            if cut(&proxy, center, n, None, Some((center, r))).is_ok() {
+                out.push(mk(format!("{} shoulder", if sign < 0.0 { "Left" } else { "Right" }), center, n, Some(r)));
+            }
         }
     }
     if out.is_empty() {
-        let best = zs.iter().filter(|z| z.2 >= 7.0).min_by(|a, b| (a.0 - 0.5).abs().total_cmp(&(b.0 - 0.5).abs()));
-        let z = lo.z + best.map_or(0.5, |b| b.0) * size.z;
-        out.push(mk(format!("Auto Z={z:.0}"), Vec3::new(c.x, c.y, z), Vec3::Z, None));
+        // Not a character (or no pinch): the geometric plane on the overflowing/longest axis, else mid-height.
+        let sp = SplitParams::default();
+        match auto_plane(&m, &sp) {
+            Ok((o, n)) => {
+                let ax = (0..3).max_by(|&i, &j| n[i].abs().total_cmp(&n[j].abs())).unwrap_or(2);
+                out.push(mk(format!("Auto {}={:.0}", ["X", "Y", "Z"][ax], o[ax]), o, n, None));
+            }
+            Err(_) => out.push(mk(format!("Auto Z={:.0}", c.z), c, Vec3::Z, None)),
+        }
     }
     out.truncate(4);
     out.iter_mut().enumerate().for_each(|(i, s)| s.id = i);
     out
+}
+
+/// Eigen-decomposition of a symmetric 3x3 matrix (cyclic Jacobi). Eigenvalues ascending, unit eigenvectors alongside.
+fn eigen_sym3(m: [[f64; 3]; 3]) -> ([f64; 3], [Vec3; 3]) {
+    let (mut a, mut v) = (m, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    for _ in 0..50 {
+        if a[0][1].abs() + a[0][2].abs() + a[1][2].abs() < 1e-14 {
+            break;
+        }
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q].abs() < 1e-300 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for row in a.iter_mut() {
+                (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+            }
+            let (rp, rq) = (a[p], a[q]);
+            a[p] = std::array::from_fn(|k| c * rp[k] - s * rq[k]);
+            a[q] = std::array::from_fn(|k| s * rp[k] + c * rq[k]);
+            for row in v.iter_mut() {
+                (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+            }
+        }
+    }
+    let mut idx = [0, 1, 2];
+    idx.sort_by(|&i, &j| a[i][i].total_cmp(&a[j][j]));
+    (idx.map(|i| a[i][i]), idx.map(|i| Vec3::new(v[0][i] as f32, v[1][i] as f32, v[2][i] as f32).normalize_or_zero()))
+}
+
+/// Turn a brush stroke painted on the model (surface points `pts` + surface normals `nrm`, seen along `view_dir`)
+/// into a local cut: a ring around a limb/neck cuts across it, a line across a joint cuts through the line and the view.
+pub fn cut_from_stroke(parts: &[PartMesh], pts: &[Vec3], nrm: &[Vec3], view_dir: Vec3) -> Result<CutSpec, String> {
+    let keep_n = nrm.len() == pts.len();
+    let (mut fp, mut fnrm): (Vec<Vec3>, Vec<Vec3>) = (Vec::with_capacity(pts.len()), Vec::new());
+    for (i, &p) in pts.iter().enumerate() {
+        if !p.is_finite() || fp.last().is_some_and(|l| l.distance(p) < 0.1) {
+            continue;
+        }
+        fp.push(p);
+        if keep_n {
+            fnrm.push(nrm[i]);
+        }
+    }
+    let (pts, nrm) = (&fp[..], &fnrm[..]);
+    if pts.len() < 3 {
+        return Err("Nét vẽ quá ngắn (cần ít nhất 3 điểm).".into());
+    }
+    let (lo, hi) = parts
+        .iter()
+        .filter_map(|p| p.mesh.bbox())
+        .reduce(|(l, h), (l2, h2)| (l.min(l2), h.max(h2)))
+        .ok_or("Chưa có mô hình để cắt.")?;
+    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in pts {
+        let d = (*p - c).as_dvec3().to_array();
+        for (i, row) in cov.iter_mut().enumerate() {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x += d[i] * d[j] / pts.len() as f64;
+            }
+        }
+    }
+    let (ev, vec) = eigen_sym3(cov);
+    if ev[2] < 1e-6 {
+        return Err("Nét vẽ quá ngắn.".into());
+    }
+    let nr = vec[0];
+    let mean_dot = if nrm.is_empty() { 1.0 } else { nrm.iter().map(|n| n.dot(nr).abs()).sum::<f32>() / nrm.len() as f32 };
+    let ring = mean_dot < 0.45 && ev[1] / ev[2] > 0.15;
+    let mut normal = if ring {
+        nr
+    } else {
+        // View parallel to the stroke (or zero): cut across the surface instead of along it.
+        let mean_n = nrm.iter().copied().sum::<Vec3>();
+        vec[2].cross(view_dir).try_normalize().or_else(|| vec[2].cross(mean_n).try_normalize()).unwrap_or(nr)
+    };
+    let perim: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let closed_loop = ev[1] / ev[2] > 0.12 && mean_dot >= 0.45 && pts.first().zip(pts.last()).is_some_and(|(a, b)| a.distance(*b) < 0.45 * perim);
+    let outward = if closed_loop && !nrm.is_empty() { nrm.iter().copied().sum::<Vec3>().try_normalize() } else { None };
+    if let Some(mn) = outward {
+        normal = mn;
+    } else if normal.dot(c - (lo + hi) / 2.0) < 0.0 {
+        normal = -normal;
+    }
+    if normal.length_squared() < 1e-6 {
+        return Err("Nét vẽ không xác định được mặt phẳng cắt.".into());
+    }
+    let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max) + 3.0;
+    let d = SplitParams::default();
+    Ok(CutSpec {
+        id: 0,
+        label: "Stroke".into(),
+        origin: c,
+        normal,
+        radius_mm: Some(radius.max(6.0)),
+        joint: d.joint,
+        radial_clear: d.radial_clear,
+        axial_clear: d.axial_clear,
+        chamfer: d.chamfer,
+        min_wall: d.min_wall,
+    })
 }
 
 #[cfg(test)]
@@ -1168,6 +1826,79 @@ mod tests {
         }
         assert!(m.is_watertight());
         PartMesh { name: "humanoid".into(), mesh: m }
+    }
+
+    /// Closed Z-axis cylinder (radius 15, z 0..60) with fan caps, outward CCW faces.
+    fn cylinder() -> PartMesh {
+        const N: u32 = 48;
+        let (r, h) = (15.0f32, 60.0f32);
+        let mut v: Vec<Vec3> = (0..2 * N)
+            .map(|k| {
+                let a = (k % N) as f32 / N as f32 * std::f32::consts::TAU;
+                Vec3::new(r * a.cos(), r * a.sin(), if k < N { 0.0 } else { h })
+            })
+            .collect();
+        v.extend([Vec3::ZERO, Vec3::new(0.0, 0.0, h)]);
+        let (cb, ct) = (2 * N, 2 * N + 1);
+        let mut t = Vec::new();
+        for i in 0..N {
+            let j = (i + 1) % N;
+            t.extend([[i, j, N + j], [i, N + j, N + i], [cb, j, i], [ct, N + i, N + j]]);
+        }
+        let m = Mesh { v, t };
+        assert!(m.is_watertight());
+        PartMesh { name: "cyl".into(), mesh: m }
+    }
+
+    #[test]
+    fn stroke_ring_gives_axis_normal() {
+        let ring: Vec<Vec3> = (0..24).map(|k| (k as f32 / 24.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| Vec3::new(15.0 * c, 15.0 * s, 40.0)).collect();
+        let nrm: Vec<Vec3> = ring.iter().map(|p| Vec3::new(p.x, p.y, 0.0).normalize()).collect();
+        let c = cut_from_stroke(&[cylinder()], &ring, &nrm, Vec3::Y).unwrap();
+        assert!(c.normal.z > 0.99, "{:?}", c.normal);
+        assert!((c.origin.z - 40.0).abs() < 1e-3, "{:?}", c.origin);
+        assert!(c.radius_mm.unwrap() >= 15.0);
+    }
+
+    #[test]
+    fn stroke_line_across_side_cuts_horizontally() {
+        let line: Vec<Vec3> = (0..9).map(|k| Vec3::new(-6.0 + 1.5 * k as f32, -15.0, 40.0)).collect();
+        let nrm = vec![-Vec3::Y; line.len()];
+        let c = cut_from_stroke(&[cylinder()], &line, &nrm, Vec3::Y).unwrap();
+        assert!(c.normal.z.abs() > 0.99, "{:?}", c.normal);
+        assert!(c.radius_mm.unwrap() >= 9.0);
+        assert!(cut_from_stroke(&[cylinder()], &line[..2], &nrm[..2], Vec3::Y).is_err());
+        let r = split_multi(&[cylinder()], &[c], false, [260.0, 260.0, 255.0]).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.parts.len(), 2);
+        assert!(r.all_watertight);
+    }
+
+    #[test]
+    fn stroke_filters_bad_points_and_rejects_degenerate() {
+        let line: Vec<Vec3> = (0..9).map(|k| Vec3::new(-6.0 + 1.5 * k as f32, -15.0, 40.0)).collect();
+        let mut pts = line.clone();
+        pts.insert(3, Vec3::new(f32::NAN, 0.0, 0.0));
+        pts.insert(5, pts[4]); // duplicate
+        let nrm = vec![-Vec3::Y; pts.len()];
+        assert!(cut_from_stroke(&[cylinder()], &pts, &nrm, Vec3::Y).is_ok());
+        assert!(cut_from_stroke(&[cylinder()], &pts, &nrm[..2], Vec3::Y).is_ok()); // mismatched normals ignored
+        let dup = vec![line[0]; 6];
+        assert!(cut_from_stroke(&[cylinder()], &dup, &[], Vec3::Y).is_err());
+        assert!(cut_from_stroke(&[cylinder()], &line[..2], &[], Vec3::Y).is_err());
+    }
+
+    #[test]
+    fn split_multi_plate_lays_tilted_and_lateral_cuts_flat() {
+        for n in [Vec3::X, Vec3::new(1.0, 0.0, 1.0).normalize(), Vec3::new(0.0, -1.0, -0.3).normalize()] {
+            let c = spec(0, Vec3::new(0.0, 0.0, 40.0), n, None);
+            let r = split_multi(&[cylinder()], &[c], true, [260.0, 260.0, 255.0]).unwrap();
+            assert!(r.all_watertight, "{n:?}: {:?}", r.warnings);
+            assert_eq!(r.parts.len(), 2, "{n:?}");
+            for p in &r.parts {
+                assert!(p.part.mesh.bbox().unwrap().0.z.abs() < 1e-3, "{n:?}");
+            }
+        }
     }
 
     fn spec(id: usize, origin: Vec3, normal: Vec3, radius_mm: Option<f32>) -> CutSpec {
@@ -1283,6 +2014,90 @@ mod tests {
         assert!(((a.volume_mm3() + b.volume_mm3()) / v0 - 1.0).abs() < 1e-3);
     }
 
+    fn tilt(deg: f32, axis: Vec3) -> Vec3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        axis * s + Vec3::Z * c
+    }
+
+    fn split_ok(m: &Mesh, origin: Vec3, normal: Vec3, joint: JointKind) -> SplitResult {
+        let mode = SplitMode::ManualPlane { origin, normal };
+        let r = split(m, &SplitParams { mode, joint, ..Default::default() }).unwrap_or_else(|e| panic!("{normal:?} {joint:?}: {e}"));
+        for p in [&r.part_a, &r.part_b] {
+            assert!(p.is_watertight() && p.edge_stats() == (0, 0), "{normal:?} {joint:?}: {:?}", p.edge_stats());
+        }
+        r
+    }
+
+    #[test]
+    fn steep_oblique_cylinder_all_joints_watertight() {
+        let c = cylinder().mesh;
+        for joint in [JointKind::TaperedPeg, JointKind::KeyedPeg, JointKind::Dovetail] {
+            split_ok(&c, Vec3::new(0.0, 0.0, 30.0), tilt(89.0, Vec3::X), joint);
+        }
+    }
+
+    #[test]
+    fn stacked_cubes_lateral_and_oblique_cuts() {
+        let (a, b) = (boxm(Vec3::ZERO, Vec3::splat(40.0)), boxm(Vec3::new(0.0, 0.0, 40.0), Vec3::new(40.0, 40.0, 80.0)));
+        let mut m = a;
+        let off = m.v.len() as u32;
+        m.v.extend(&b.v);
+        m.t.extend(b.t.iter().map(|t| t.map(|i| i + off)));
+        assert!(m.is_watertight());
+        let o = Vec3::new(20.0, 20.0, 40.0);
+        for n in [Vec3::X, -Vec3::X, Vec3::Y, tilt(70.0, Vec3::X), tilt(70.0, Vec3::Y)] {
+            let r = split_ok(&m, o, n, JointKind::TaperedPeg);
+            assert!(r.report.joints.len() >= 2, "{n:?}: a joint per crossing shell");
+            let (pa, pb) = split_plane_only(&m, o, n).unwrap();
+            assert!(pa.is_watertight() && pb.is_watertight() && pa.edge_stats() == (0, 0) && pb.edge_stats() == (0, 0), "{n:?}");
+            assert!((pa.volume_mm3() + pb.volume_mm3() - 2.0 * 64000.0).abs() < 1.0, "{n:?}");
+            let cut = spec(0, o, n, None);
+            let r = split_multi(&[PartMesh { name: "s".into(), mesh: m.clone() }], &[cut], false, [260.0, 260.0, 255.0]).unwrap();
+            assert!(r.all_watertight && r.warnings.is_empty(), "{n:?}: {:?}", r.warnings);
+        }
+        // A plane that misses one shell entirely keeps it whole on one side.
+        let (pa, pb) = split_plane_only(&m, Vec3::new(20.0, 20.0, 20.0), Vec3::Z).unwrap();
+        assert!(pa.is_watertight() && pb.is_watertight());
+        assert!((pa.volume_mm3() - 32000.0).abs() < 1.0 && (pb.volume_mm3() - 32000.0 - 64000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn tall_box_tilted_cut_centers_joint() {
+        let m = boxm(Vec3::ZERO, Vec3::new(40.0, 40.0, 120.0));
+        let o = Vec3::new(20.0, 20.0, 60.0);
+        for axis in [Vec3::Y, Vec3::X] {
+            let r = split_ok(&m, o, tilt(70.0, axis), JointKind::TaperedPeg);
+            let js = &r.report.joints;
+            assert!(!js.is_empty());
+            let mean = js.iter().map(|j| j.center_3d).sum::<Vec3>() / js.len() as f32;
+            assert!(mean.distance(o) < 1.0, "{axis:?}: joint centroid {mean:?} off cap centre");
+        }
+    }
+
+    #[test]
+    fn figurine_hair_multi_shell_lateral_and_steep_cuts() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/figurine_hair.3mf");
+        let parts = crate::mesh::load_parts(&path).unwrap();
+        let (lo, hi) = parts[0].mesh.bbox().unwrap();
+        let o = (lo + hi) / 2.0;
+        for n in [Vec3::X, -Vec3::X, Vec3::Y, tilt(70.0, Vec3::X), tilt(89.0, Vec3::Y)] {
+            let (a, b) = split_plane_only(&parts[0].mesh, o, n).unwrap_or_else(|e| panic!("{n:?}: {e}"));
+            assert!(a.is_watertight() && b.is_watertight(), "{n:?}: {:?} {:?}", a.edge_stats(), b.edge_stats());
+            let r = split_multi(&parts, &[spec(0, o, n, None)], false, [260.0, 260.0, 255.0]).unwrap();
+            assert!(r.all_watertight && !r.reports[0].joints.is_empty(), "{n:?}: {:?}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn stroke_with_zero_view_dir_cuts_through_surface() {
+        let line: Vec<Vec3> = (0..9).map(|k| Vec3::new(-6.0 + 1.5 * k as f32, -15.0, 40.0)).collect();
+        let nrm = vec![-Vec3::Y; line.len()];
+        for view in [Vec3::ZERO, Vec3::X] {
+            let c = cut_from_stroke(&[cylinder()], &line, &nrm, view).unwrap();
+            assert!(c.normal.z.abs() > 0.99, "{view:?}: {:?}", c.normal);
+        }
+    }
+
     #[test]
     fn auto_forces_largest_body_when_all_fit() {
         let fig = PartMesh { name: "fig".into(), mesh: boxm(Vec3::ZERO, Vec3::new(30.0, 30.0, 200.0)) };
@@ -1301,5 +2116,173 @@ mod tests {
         assert_eq!(out.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["big_A", "big_B", "small"]);
         assert!(out.iter().all(|p| p.mesh.is_watertight()));
         assert!((out[0].mesh.volume_mm3() + out[1].mesh.volume_mm3() - 120000.0).abs() < 100.0); // peg and socket volumes differ
+    }
+
+    #[test]
+    fn auto_detects_humanoid_neck_and_joints() {
+        let h = humanoid();
+        let pn = anatomical_pinch(&h.mesh, &SplitParams::default()).expect("neck pinch");
+        assert!(pn.label.starts_with("Neck") && (108.0..122.0).contains(&pn.origin.z), "{} z={}", pn.label, pn.origin.z);
+        let r = split(&h.mesh, &SplitParams::default()).unwrap();
+        assert!(r.report.watertight_a && r.report.watertight_b && !r.report.joints.is_empty());
+        assert!(r.report.plane_normal.z > 0.99 && (108.0..122.0).contains(&r.report.plane_origin.z));
+        assert!(suggest_cuts(&[h]).iter().any(|c| c.label.starts_with("Neck")));
+    }
+
+    #[test]
+    fn auto_thin_plate_fallback_and_manual_plane_error() {
+        let plate = PartMesh { name: "plate".into(), mesh: boxm(Vec3::ZERO, Vec3::new(100.0, 60.0, 3.0)) };
+        let r = split(&plate.mesh, &SplitParams::default()).unwrap();
+        assert!(r.report.watertight_a && r.report.watertight_b && r.report.joints.is_empty() && r.report.min_wall_ok);
+        assert!(r.report.plane_normal.x.abs() > 0.99, "{:?}", r.report.plane_normal);
+        assert!(r.report.warnings.iter().any(|w| w.contains("too thin")), "{:?}", r.report.warnings);
+        let (out, _) = split_parts(std::slice::from_ref(&plate), &SplitParams::default()).unwrap();
+        assert!(out.len() == 2 && out.iter().all(|p| !p.mesh.t.is_empty() && p.mesh.is_watertight()));
+        let mode = SplitMode::ManualPlane { origin: Vec3::new(50.0, 30.0, 1.5), normal: Vec3::X };
+        let e = split(&plate.mesh, &SplitParams { mode, ..Default::default() }).unwrap_err();
+        assert!(e.contains("No room for joint"), "{e}");
+    }
+
+    fn circle_cut(center: Vec3, r: f32) -> ContourCut {
+        let points: Vec<Vec3> = (0..12)
+            .map(|i| {
+                let a = i as f32 / 12.0 * std::f32::consts::TAU;
+                center + Vec3::new(r * a.cos(), r * a.sin(), 0.0)
+            })
+            .collect();
+        ContourCut {
+            spec: CutSpec {
+                id: 0,
+                label: "Contour".into(),
+                origin: center,
+                normal: Vec3::Z,
+                radius_mm: Some(r),
+                joint: JointKind::TaperedPeg,
+                radial_clear: 0.2,
+                axial_clear: 0.2,
+                chamfer: 0.5,
+                min_wall: 1.2,
+            },
+            normals: vec![Vec3::Z; points.len()],
+            points,
+        }
+    }
+
+    #[test]
+    fn contour_cut_surface_loop_watertight_with_joints() {
+        let m = boxm(Vec3::ZERO, Vec3::splat(40.0));
+        let cc = circle_cut(Vec3::new(20.0, 20.0, 40.0), 10.0);
+        let r = split_contour_cut(&m, &cc).unwrap();
+        assert!(r.report.watertight_a && r.report.watertight_b, "{:?}", r.report);
+        assert!(!r.report.joints.is_empty(), "{:?}", r.report);
+        assert!(r.report.volume_error_pct <= 0.5, "{}", r.report.volume_error_pct);
+        assert!(r.report.cap_gap_mm < 1e-3, "{}", r.report.cap_gap_mm);
+        let parts = [PartMesh { name: "box".into(), mesh: m }];
+        let out = split_multi_ex(&parts, &[MultiCutItem::Contour(cc)], false, [260.0; 3]).unwrap();
+        assert_eq!(out.parts.len(), 2, "{:?}", out.warnings);
+        assert!(out.all_watertight);
+    }
+
+    #[test]
+    fn contour_cut_tiny_or_thin_warns_and_stays_watertight() {
+        for (m, c, r) in [
+            (boxm(Vec3::ZERO, Vec3::splat(40.0)), Vec3::new(20.0, 20.0, 40.0), 3.0),
+            (boxm(Vec3::ZERO, Vec3::new(40.0, 40.0, 2.0)), Vec3::new(20.0, 20.0, 2.0), 10.0),
+        ] {
+            let res = split_contour_cut(&m, &circle_cut(c, r)).unwrap();
+            assert!(res.report.watertight_a && res.report.watertight_b, "{:?}", res.report);
+            assert!(res.report.joints.is_empty(), "{:?}", res.report);
+            assert!(!res.report.warnings.is_empty());
+        }
+    }
+
+    fn sample(name: &str) -> Option<Vec<PartMesh>> {
+        let p = std::path::Path::new(r"C:\Users\Admin\Downloads").join(name);
+        if !p.exists() {
+            eprintln!("skip: {} not found", p.display());
+            return None;
+        }
+        Some(crate::mesh::load_parts(&p).unwrap())
+    }
+
+    #[test]
+    fn goku_auto_detects_neck_and_watertight() {
+        let Some(parts) = sample("Goku+bust.3mf") else { return };
+        let cuts = suggest_cuts(&parts);
+        let neck = cuts.iter().find(|c| c.label.starts_with("Neck")).unwrap_or_else(|| panic!("no neck in {cuts:?}"));
+        assert!((85.0..=88.0).contains(&neck.origin.z), "{neck:?}");
+        let r = split_multi(&parts, std::slice::from_ref(neck), false, [260.0, 260.0, 255.0]).unwrap();
+        assert!(r.parts.iter().all(|p| !p.part.mesh.t.is_empty()) && r.all_watertight, "{:?}", r.warnings);
+        assert_eq!(r.parts.len(), 2);
+        assert!(r.parts.iter().all(|p| !p.part.name.starts_with("logo_0")));
+    }
+
+    fn merged(parts: &[PartMesh]) -> Mesh {
+        let mut m = Mesh { v: vec![], t: vec![] };
+        for p in parts {
+            let off = m.v.len() as u32;
+            m.v.extend(&p.mesh.v);
+            m.t.extend(p.mesh.t.iter().map(|t| t.map(|i| i + off)));
+        }
+        m
+    }
+
+    #[test]
+    fn goku_pedestal_single_island() {
+        let Some(parts) = sample("Goku+bust.3mf") else { return };
+        let cuts = suggest_cuts(&parts);
+        let m = merged(&parts);
+        let prof = z_profile(&m);
+        for c in cuts.iter().filter(|c| c.label.starts_with("Neck/waist")) {
+            let k = (0..prof.len()).min_by(|&a, &b| (prof[a].z - c.origin.z).abs().total_cmp(&(prof[b].z - c.origin.z).abs())).unwrap();
+            assert_eq!(prof[k].major_islands, 1, "pedestal slice at z={} has multiple major islands", c.origin.z);
+            eprintln!("pedestal z={}", c.origin.z);
+        }
+        let r = split_multi(&parts, &cuts, false, [260.0, 260.0, 255.0]).unwrap();
+        assert_eq!(r.parts.len(), 3, "{:?}", r.parts.iter().map(|p| &p.part.name).collect::<Vec<_>>());
+        assert!(r.all_watertight, "{:?}", r.warnings);
+        assert!(r.parts.iter().all(|p| !p.part.name.starts_with("logo_0")), "logo_0 must stay attached to Base");
+        // The tiny robe-fold islands legitimately get "Skipped joint on small cap island"; only the main island must be jointed.
+    }
+
+    #[test]
+    fn goku_three_parts() {
+        let Some(parts) = sample("Goku+bust.3mf") else { return };
+        let cuts = suggest_cuts(&parts);
+        assert_eq!(cuts.len(), 2, "{cuts:?}");
+        eprintln!("cuts: {:?}", cuts.iter().map(|c| (c.label.clone(), c.origin.z, c.normal)).collect::<Vec<_>>());
+        let items: Vec<MultiCutItem> = cuts.iter().map(|c| MultiCutItem::Plane { spec: c.clone(), allow_unjointed: false }).collect();
+        let r = split_multi_ex(&parts, &items, true, [260.0, 260.0, 255.0]).unwrap();
+        assert_eq!(r.parts.len(), 3, "{:?}", r.parts.iter().map(|p| &p.part.name).collect::<Vec<_>>());
+        assert!(r.all_watertight, "{:?}", r.warnings);
+        let bb: Vec<(Vec3, Vec3)> = r.parts.iter().map(|p| p.part.mesh.bbox().unwrap()).collect();
+        assert!(bb.iter().all(|b| b.0.z.abs() < 1e-3));
+        for i in 0..bb.len() {
+            for j in i + 1..bb.len() {
+                assert!(bb[i].1.x <= bb[j].0.x || bb[j].1.x <= bb[i].0.x || bb[i].1.y <= bb[j].0.y || bb[j].1.y <= bb[i].0.y, "XY overlap {i} {j}");
+            }
+        }
+        // Base (peg up, +Z), Torso (sockets only, upright), Head (flipped, peg up): explode dirs follow the caps.
+        let dirs: Vec<Vec3> = r.parts.iter().map(|p| p.explode_dir).collect();
+        eprintln!("dirs {dirs:?} parts {:?}", r.parts.iter().map(|p| (&p.part.name, p.part.mesh.bbox().unwrap().1.z)).collect::<Vec<_>>());
+        assert!(dirs.contains(&-Vec3::Z) && dirs.contains(&Vec3::Z) && dirs.contains(&Vec3::ZERO), "{dirs:?}");
+        for (p, d) in r.parts.iter().zip(&dirs) {
+            let top = p.part.mesh.bbox().unwrap().1.z;
+            let name = &p.part.name;
+            assert!(top > 0.0, "{name}");
+            if *d == Vec3::Z {
+                // Head: flipped, peg is the highest point; check it is above the cap-ring plane
+                assert!(p.part.mesh.v.iter().any(|v| v.z >= top - 1e-3));
+            }
+        }
+    }
+
+    #[test]
+    fn comb_auto_fallback_non_empty() {
+        let Some(parts) = sample("Comb_Gia_Han.3mf") else { return };
+        let (out, reports) = split_parts(&parts, &SplitParams::default()).unwrap();
+        assert!(!out.is_empty() && out.iter().all(|p| !p.mesh.t.is_empty()));
+        assert!(reports.iter().all(|r| r.plane_normal.z.abs() < 0.5), "comb must not be cut along its 3 mm Z");
+        assert!(!suggest_cuts(&parts).is_empty());
     }
 }

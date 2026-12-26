@@ -24,7 +24,7 @@ pub mod theme;
 pub mod widgets;
 
 use i18n::{tr, Key, Lang};
-use tabs::{StudioState, TabAction, WorkflowTab};
+use tabs::{SplitUiMode, StudioState, TabAction, WorkflowTab};
 use theme::*;
 use widgets::{clicked_or_key, secondary_button, status_pill, Tone};
 
@@ -181,10 +181,14 @@ impl InvoraApp {
 
     fn run_split(&mut self) {
         let Some((lo, _)) = parts_bbox(&self.st.parts) else { return };
-        let mode = if self.st.split_mode_auto {
-            SplitMode::Auto
-        } else {
-            SplitMode::ManualPlane { origin: Vec3::new(0.0, 0.0, lo.z + self.st.split_z_mm), normal: Vec3::Z }
+        let mode = match self.st.split_mode {
+            SplitUiMode::Auto => SplitMode::Auto,
+            SplitUiMode::ManualZ => SplitMode::ManualPlane { origin: Vec3::new(0.0, 0.0, lo.z + self.st.split_z_mm), normal: Vec3::Z },
+            SplitUiMode::FreePlane => {
+                let [tx, ty] = self.st.split_free_tilt;
+                let n = glam::Quat::from_euler(glam::EulerRot::XYZ, tx.to_radians(), ty.to_radians(), 0.0) * Vec3::Z;
+                SplitMode::ManualPlane { origin: Vec3::from(self.st.split_free_origin), normal: if self.st.split_free_flip { -n } else { n } }
+            }
         };
         let params = SplitParams {
             mode,
@@ -229,6 +233,7 @@ impl InvoraApp {
         self.split_out.clear();
         if let Some((lo, hi)) = parts_bbox(&l.parts) {
             st.split_z_mm = (hi.z - lo.z) / 2.0;
+            st.split_free_origin = [0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z)];
         }
         st.viewport.set_scene(preview(&l.parts), Vec::new(), Vec3::ZERO, Vec3::Z);
         st.parts = l.parts;

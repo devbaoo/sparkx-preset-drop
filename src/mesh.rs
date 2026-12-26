@@ -107,13 +107,207 @@ impl Mesh {
     /// Vertex-clustering decimation to a connected low-poly shell of roughly `max_tris` triangles:
     /// vertices snap to a cubic grid, cluster positions are averaged, collapsed/duplicate triangles dropped.
     pub fn decimate_for_preview(&self, max_tris: usize) -> Mesh {
+        self.decimate_kept(max_tris).0
+    }
+
+    /// Same as [`Self::decimate_for_preview`], carrying one colour id per source triangle.
+    pub fn decimate_for_preview_colored(&self, tri_colors: &[u16], max_tris: usize) -> (Mesh, Vec<u16>) {
+        if tri_colors.is_empty() {
+            return (self.decimate_for_preview(max_tris), Vec::new());
+        }
+        let (mesh, kept) = self.decimate_kept(max_tris);
+        let colors = kept.into_iter().map(|i| tri_colors.get(i).copied().unwrap_or(0)).collect();
+        (mesh, colors)
+    }
+
+    /// Taubin (λ|μ) surface smoothing that never touches boundaries, creases, planar patches (cut caps, peg walls)
+    /// or bed-contact vertices, and rejects any move that flips or collapses an incident triangle.
+    pub fn smooth_surface(&mut self, iterations: usize) {
+        let (nv, nt) = (self.v.len(), self.t.len());
+        if iterations == 0 || nt == 0 {
+            return;
+        }
+        let tn = |v: &[Vec3], t: &[u32; 3]| (v[t[1] as usize] - v[t[0] as usize]).cross(v[t[2] as usize] - v[t[0] as usize]);
+        let fnorm: Vec<Vec3> = self.t.iter().map(|t| tn(&self.v, t).normalize_or_zero()).collect();
+        // (min, max, tri << 1 | direction) sorted -> edge groups
+        let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(nt * 3);
+        for (i, t) in self.t.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                edges.push((a.min(b), a.max(b), (i as u32) << 1 | (a > b) as u32));
+            }
+        }
+        edges.sort_unstable();
+        let mut pinned = vec![false; nv];
+        let mut planar = vec![false; nt];
+        let mut tadj = vec![[u32::MAX; 3]; nt];
+        let mut uniq: Vec<(u32, u32)> = Vec::with_capacity(edges.len() / 2 + 1);
+        let mut s = 0;
+        while s < edges.len() {
+            let (a, b) = (edges[s].0, edges[s].1);
+            let mut e = s;
+            while e < edges.len() && edges[e].0 == a && edges[e].1 == b {
+                e += 1;
+            }
+            uniq.push((a, b));
+            if e - s == 2 && (edges[s].2 ^ edges[s + 1].2) & 1 == 1 {
+                let (t1, t2) = ((edges[s].2 >> 1) as usize, (edges[s + 1].2 >> 1) as usize);
+                let d = fnorm[t1].dot(fnorm[t2]);
+                for (x, y) in [(t1, t2), (t2, t1)] {
+                    let slot = tadj[x].iter_mut().find(|n| **n == u32::MAX).unwrap();
+                    *slot = y as u32;
+                }
+                if d < 0.848 {
+                    pinned[a as usize] = true;
+                    pinned[b as usize] = true;
+                }
+            } else {
+                pinned[a as usize] = true;
+                pinned[b as usize] = true;
+            }
+            s = e;
+        }
+        drop(edges);
+        // Coplanar components (>= 3 tris, every member within ~2° of the seed normal) are frozen: flat cut caps and
+        // thin cap annuli, while 2-tri facets of coarse curved walls stay free.
+        let mut seen = vec![false; nt];
+        let mut comp: Vec<usize> = Vec::new();
+        let mut cands: Vec<(f32, Vec3, f32)> = Vec::new();
+        for t0 in 0..nt {
+            if seen[t0] || fnorm[t0] == Vec3::ZERO {
+                continue;
+            }
+            let seed_n = fnorm[t0];
+            seen[t0] = true;
+            comp.clear();
+            comp.push(t0);
+            let mut head = 0;
+            while head < comp.len() {
+                let cur = comp[head];
+                head += 1;
+                for &nb in tadj[cur].iter().filter(|&&n| n != u32::MAX) {
+                    let nb = nb as usize;
+                    if !seen[nb] && fnorm[cur].dot(fnorm[nb]) > 0.9995 && seed_n.dot(fnorm[nb]) > 0.9992 {
+                        seen[nb] = true;
+                        comp.push(nb);
+                    }
+                }
+            }
+            if comp.len() >= 3 {
+                comp.iter().for_each(|&t| planar[t] = true);
+                if comp.len() >= 8 {
+                    let area: f32 = comp.iter().map(|&t| 0.5 * tn(&self.v, &self.t[t]).length()).sum();
+                    if area >= 2.0 {
+                        cands.push((area, seed_n, self.v[self.t[t0][0] as usize].dot(seed_n)));
+                    }
+                }
+            }
+        }
+        // Only the largest distinct cut/bed planes matter; keep the scan below O(nt) regardless of sculpt facets.
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut planes: Vec<(Vec3, f32)> = Vec::new();
+        for (_, n, d) in cands {
+            if planes.len() >= 24 {
+                break;
+            }
+            if !planes.iter().any(|&(pn, pd)| pn.dot(n) > 0.9995 && (pd - d).abs() < 1e-3) {
+                planes.push((n, d));
+            }
+        }
+        // Tiny (1-2 tri) islands lying exactly on a recorded cut/bed plane are frozen too.
+        for t in 0..nt {
+            if planar[t] {
+                continue;
+            }
+            if planes.iter().any(|&(pn, pd)| {
+                (fnorm[t] == Vec3::ZERO || fnorm[t].dot(pn) > 0.99)
+                    && self.t[t].iter().all(|&i| (self.v[i as usize].dot(pn) - pd).abs() < 2e-3)
+            }) {
+                planar[t] = true;
+            }
+        }
+        for (t, _) in self.t.iter().zip(&planar).filter(|(_, &p)| p) {
+            t.iter().for_each(|&i| pinned[i as usize] = true);
+        }
+        if let Some((lo, _)) = self.bbox() {
+            for (i, p) in self.v.iter().enumerate() {
+                if p.z <= lo.z + 0.02 {
+                    pinned[i] = true;
+                }
+            }
+        }
+        // vertex -> vertex CSR (edges are unique so neighbours are already deduped)
+        let mut off = vec![0u32; nv + 1];
+        for &(a, b) in &uniq {
+            off[a as usize + 1] += 1;
+            off[b as usize + 1] += 1;
+        }
+        for i in 0..nv {
+            off[i + 1] += off[i];
+        }
+        let mut nbrs = vec![0u32; off[nv] as usize];
+        let mut cur = off.clone();
+        for &(a, b) in &uniq {
+            nbrs[cur[a as usize] as usize] = b;
+            cur[a as usize] += 1;
+            nbrs[cur[b as usize] as usize] = a;
+            cur[b as usize] += 1;
+        }
+        // vertex -> face CSR
+        let mut foff = vec![0u32; nv + 1];
+        for t in &self.t {
+            t.iter().for_each(|&i| foff[i as usize + 1] += 1);
+        }
+        for i in 0..nv {
+            foff[i + 1] += foff[i];
+        }
+        let mut faces = vec![0u32; foff[nv] as usize];
+        let mut fcur = foff.clone();
+        for (ti, t) in self.t.iter().enumerate() {
+            for &i in t {
+                faces[fcur[i as usize] as usize] = ti as u32;
+                fcur[i as usize] += 1;
+            }
+        }
+        let mut pos = std::mem::take(&mut self.v);
+        for _ in 0..iterations {
+            for f in [0.45f32, -0.48] {
+                let mut next = pos.clone();
+                for vi in 0..nv {
+                    let (n0, n1) = (off[vi] as usize, off[vi + 1] as usize);
+                    if pinned[vi] || n0 == n1 {
+                        continue;
+                    }
+                    let avg = nbrs[n0..n1].iter().fold(Vec3::ZERO, |a, &j| a + pos[j as usize]) / (n1 - n0) as f32;
+                    let cand = pos[vi] + f * (avg - pos[vi]);
+                    let ok = faces[foff[vi] as usize..foff[vi + 1] as usize].iter().all(|&ti| {
+                        let t = self.t[ti as usize];
+                        let old = tn(&pos, &t);
+                        let mut moved = t.map(|i| pos[i as usize]);
+                        let k = t.iter().position(|&i| i as usize == vi).unwrap();
+                        moved[k] = cand;
+                        let new = (moved[1] - moved[0]).cross(moved[2] - moved[0]);
+                        old.dot(new) >= 0.0 && new.length() * 0.5 >= 1e-10
+                    });
+                    if ok {
+                        next[vi] = cand;
+                    }
+                }
+                pos = next;
+            }
+        }
+        self.v = pos;
+    }
+
+    /// Decimated mesh plus the source index of every kept triangle.
+    fn decimate_kept(&self, max_tris: usize) -> (Mesh, Vec<usize>) {
         if max_tris == 0 {
-            return Mesh::default();
+            return (Mesh::default(), Vec::new());
         }
         let Some((lo, hi)) = self.bbox().filter(|_| self.t.len() > max_tris) else {
-            return self.clone();
+            return (self.clone(), (0..self.t.len()).collect());
         };
-        let n = (max_tris as f32 / 2.0).sqrt().clamp(24.0, 96.0);
+        let n = (max_tris as f32 / 2.0).sqrt().clamp(24.0, 220.0);
         let cell = ((hi - lo).max_element() / n).max(f32::EPSILON);
         let mut ids: HashMap<[i32; 3], u32> = HashMap::new();
         let mut acc: Vec<(Vec3, u32)> = Vec::new();
@@ -133,19 +327,75 @@ impl Mesh {
             })
             .collect();
         let mut seen = std::collections::HashSet::new();
-        let t = self
+        let (t, kept): (Vec<[u32; 3]>, Vec<usize>) = self
             .t
             .iter()
-            .map(|t| t.map(|i| vmap[i as usize]))
-            .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
-            .filter(|t| {
+            .enumerate()
+            .map(|(i, t)| (i, t.map(|i| vmap[i as usize])))
+            .filter(|(_, t)| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+            .filter(|(_, t)| {
                 let mut k = *t;
                 k.sort_unstable();
                 seen.insert(k)
             })
-            .collect();
-        Mesh { v: acc.into_iter().map(|(s, c)| s / c as f32).collect(), t }
+            .map(|(i, t)| (t, i))
+            .unzip();
+        (Mesh { v: acc.into_iter().map(|(s, c)| s / c as f32).collect(), t }, kept)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ColorPaletteItem {
+    pub id: u16,
+    pub hex: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColoredPart {
+    pub part: PartMesh,
+    pub default_color_id: u16,
+    pub tri_colors: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedModelColors {
+    pub palette: Vec<ColorPaletteItem>,
+    pub parts: Vec<ColoredPart>,
+}
+
+/// Like [`load_parts`] but keeps filament colours (`.3mf`); `.stl`/`.obj` get one default colour.
+pub fn load_colored_parts(path: &Path) -> Result<LoadedModelColors, String> {
+    let is_3mf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+    if !is_3mf {
+        return Ok(LoadedModelColors {
+            palette: vec![ColorPaletteItem { id: 1, hex: "#D8D3C6".into(), label: "Color 1".into() }],
+            parts: load_parts(path)?
+                .into_iter()
+                .map(|part| ColoredPart { part, default_color_id: 1, tri_colors: vec![] })
+                .collect(),
+        });
+    }
+    let model = crate::analyzer::read_3mf_colored_meshes(path)?;
+    Ok(LoadedModelColors {
+        palette: model
+            .palette
+            .into_iter()
+            .map(|(id, hex)| ColorPaletteItem { id, hex, label: format!("Color {id}") })
+            .collect(),
+        parts: model
+            .bodies
+            .into_iter()
+            .map(|b| ColoredPart {
+                part: PartMesh {
+                    name: quick_xml::escape::unescape(&b.name).map(|s| s.into_owned()).unwrap_or(b.name),
+                    mesh: Mesh { v: b.vertices.into_iter().map(Vec3::from).collect(), t: b.triangles },
+                },
+                default_color_id: b.default_color_id,
+                tri_colors: b.tri_colors,
+            })
+            .collect(),
+    })
 }
 
 /// Load a `.3mf`, `.stl` or `.obj` as named parts.
@@ -299,9 +549,97 @@ pub fn write_3mf(path: &Path, parts: &[(&str, &Mesh)]) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a 3MF with per-object filament colours (`basematerials` + `extruder` metadata).
+/// Each part is `(name, mesh, color_id, hex)`.
+pub fn write_3mf_colored(path: &Path, parts: &[(&str, &Mesh, u16, &str)]) -> Result<(), String> {
+    let mut slots: Vec<(u16, String)> = parts.iter().map(|p| (p.2, p.3.to_ascii_uppercase())).collect();
+    slots.sort();
+    slots.dedup_by_key(|s| s.0);
+    let slot_of = |id: u16| slots.iter().position(|s| s.0 == id).unwrap_or(0);
+    let mut objects = String::from("<basematerials id=\"1\">");
+    for (id, hex) in &slots {
+        objects.push_str(&format!("<base name=\"Color_{id}\" displaycolor=\"{}\"/>", xml_esc(hex)));
+    }
+    objects.push_str("</basematerials>");
+    let mut build = String::new();
+    let mut cfg = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (i, (name, m, cid, _)) in parts.iter().enumerate() {
+        let id = i + 2; // id 1 is the material group
+        let n = xml_esc(name);
+        let idx = slot_of(*cid);
+        objects.push_str(&format!(
+            "<object id=\"{id}\" name=\"{n}\" type=\"model\" pid=\"1\" pindex=\"{idx}\"><mesh><vertices>"
+        ));
+        for p in &m.v {
+            objects.push_str(&format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", p.x, p.y, p.z));
+        }
+        objects.push_str("</vertices><triangles>");
+        for t in &m.t {
+            objects.push_str(&format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>", t[0], t[1], t[2]));
+        }
+        objects.push_str("</triangles></mesh></object>");
+        build.push_str(&format!("<item objectid=\"{id}\"/>"));
+        cfg.push_str(&format!(
+            "<object id=\"{id}\"><metadata key=\"name\" value=\"{n}\"/><metadata key=\"extruder\" value=\"{}\"/></object>\n",
+            idx + 1
+        ));
+    }
+    cfg.push_str("</config>\n");
+    let model = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>{objects}</resources><build>{build}</build></model>"
+    );
+    let project =
+        serde_json::json!({ "filament_colour": slots.iter().map(|s| s.1.clone()).collect::<Vec<_>>() }).to_string();
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/><Default Extension=\"config\" ContentType=\"text/xml\"/></Types>";
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>";
+
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = std::fs::File::create(path).map_err(|e| err(&e))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, body) in [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("3D/3dmodel.model", model.as_str()),
+        ("Metadata/model_settings.config", cfg.as_str()),
+        ("Metadata/project_settings.config", project.as_str()),
+    ] {
+        zip.start_file(name, opts).map_err(|e| err(&e))?;
+        zip.write_all(body.as_bytes()).map_err(|e| err(&e))?;
+    }
+    zip.finish().map_err(|e| err(&e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colored_load_parity_decimate_and_write_roundtrip() {
+        let tri = |o: f32| Mesh {
+            v: vec![Vec3::new(o, 0.0, 0.0), Vec3::new(o + 1.0, 0.0, 0.0), Vec3::new(o, 1.0, 0.0)],
+            t: vec![[0, 1, 2]],
+        };
+        let (a, b) = (tri(0.0), tri(5.0));
+        let path = std::env::temp_dir().join("sparkx_colored_roundtrip.3mf");
+        write_3mf_colored(&path, &[("A", &a, 3, "#112233"), ("B", &b, 1, "#AABBCC")]).unwrap();
+        let plain = load_parts(&path).unwrap();
+        let col = load_colored_parts(&path).unwrap();
+        assert_eq!(plain.len(), col.parts.len());
+        for (p, c) in plain.iter().zip(&col.parts) {
+            assert_eq!(p.mesh.t, c.part.mesh.t);
+            assert_eq!(p.name, c.part.name);
+        }
+        // slots sorted by id: 1 -> #AABBCC (extruder 1), 3 -> #112233 (extruder 2)
+        assert_eq!(col.parts[0].default_color_id, 2);
+        assert_eq!(col.parts[1].default_color_id, 1);
+        assert_eq!(col.palette[0].hex, "#AABBCC");
+        assert_eq!(col.palette[1].hex, "#112233");
+        let (dm, dc) = a.decimate_for_preview_colored(&[4], 10);
+        assert_eq!((dm.t.len(), dc), (1, vec![4]));
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// 10 mm cube, outward CCW, 8 shared vertices.
     fn cube() -> Mesh {
@@ -372,6 +710,48 @@ mod tests {
             assert_eq!(part.mesh.t.len(), 12);
             check(&part.mesh);
         }
+    }
+
+    #[test]
+    fn smooth_surface_keeps_cube_and_cut_cap() {
+        let mut c = cube();
+        let before = c.v.clone();
+        c.smooth_surface(4);
+        assert_eq!(c.v, before);
+
+        // lower hemisphere (R=10) closed by a planar cap fan at z = 0
+        let (r, k, m) = (10.0f32, 8usize, 24usize);
+        let mut v = vec![Vec3::new(0.0, 0.0, -r)];
+        for ri in 1..=k {
+            let th = ri as f32 * std::f32::consts::FRAC_PI_2 / k as f32;
+            for j in 0..m {
+                let ph = j as f32 * std::f32::consts::TAU / m as f32;
+                v.push(Vec3::new(r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), -r * th.cos()));
+            }
+        }
+        let ring = |ri: usize, j: usize| (1 + (ri - 1) * m + j % m) as u32;
+        let mut t = Vec::new();
+        for j in 0..m {
+            t.push([0, ring(1, j + 1), ring(1, j)]);
+        }
+        for ri in 1..k {
+            for j in 0..m {
+                t.push([ring(ri, j), ring(ri, j + 1), ring(ri + 1, j + 1)]);
+                t.push([ring(ri, j), ring(ri + 1, j + 1), ring(ri + 1, j)]);
+            }
+        }
+        v.push(Vec3::ZERO);
+        let ctr = v.len() as u32 - 1;
+        for j in 0..m {
+            t.push([ctr, ring(k, j), ring(k, j + 1)]);
+        }
+        let mut s = Mesh { v, t };
+        assert!(s.is_watertight() && s.volume_mm3() > 0.0);
+        let orig = s.v.clone();
+        s.smooth_surface(4);
+        assert!(s.is_watertight());
+        assert!(s.v.iter().zip(&orig).any(|(a, b)| a != b), "interior should move");
+        assert!(s.v.iter().skip(1 + (k - 1) * m).all(|p| p.z.abs() < 1e-5), "cap stays coplanar");
     }
 
     #[test]

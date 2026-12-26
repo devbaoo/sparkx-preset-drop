@@ -1,17 +1,21 @@
 [package]
 name = "invora-print-studio-app"
-version = "0.4.0"
+version = "0.5.0"
 description = "Invora Print Studio — Precision 3D Print Prep, Joint Splitting & Costing for Creality SPARKX i7"
 authors = ["Invora"]
 edition = "2021"
 
 [lib]
 name = "invora_print_studio_app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "invora-print-studio"
 path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

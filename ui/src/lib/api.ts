@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ActionOutcomeDto,
+  ColorSplitRequestDto,
+  ColorSplitResponseDto,
   CostBreakdown,
   CutSpecDto,
   EnvironmentDto,
@@ -29,11 +31,15 @@ export async function pickModelFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function pickSavePath(defaultName: string, ext: string): Promise<string | null> {
+export async function pickSavePath(
+  defaultName: string,
+  ext: string | string[],
+): Promise<string | null> {
   if (!isTauriRuntime()) return defaultName;
+  const exts = Array.isArray(ext) ? ext : [ext];
   const selected = await saveDialog({
     defaultPath: defaultName,
-    filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    filters: exts.map((e) => ({ name: e.toUpperCase(), extensions: [e] })),
   });
   return selected ?? null;
 }
@@ -116,6 +122,59 @@ export async function suggestCuts(): Promise<CutSpecDto[]> {
   return invoke<CutSpecDto[]>("suggest_cuts_cmd");
 }
 
+export async function strokeToCut(
+  points: [number, number, number][],
+  normals: [number, number, number][],
+  viewDir: [number, number, number],
+  closedContour = false,
+): Promise<CutSpecDto> {
+  if (!isTauriRuntime()) {
+    const c = points.reduce((a, p) => [a[0] + p[0], a[1] + p[1], a[2] + p[2]], [0, 0, 0]).map((v) => v / points.length);
+    return {
+      id: 0,
+      label: "Nét vẽ",
+      origin: [c[0], c[1], c[2]],
+      normal: [0, 0, 1],
+      radius_mm: 20,
+      joint: "tapered",
+      radial_clear: 0.2,
+      axial_clear: 0.25,
+      chamfer: 0.6,
+      min_wall: 1.6,
+      enabled: true,
+      closed_contour: closedContour,
+    };
+  }
+  return invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour });
+}
+
+export async function splitByColor(params: ColorSplitRequestDto): Promise<ColorSplitResponseDto> {
+  if (!isTauriRuntime()) {
+    const parts = Array.from({ length: 2 }, (_, i) => ({
+      name: `Color_${i + 1}`,
+      is_part_b: i > 0,
+      part_index: i,
+      explode_dir: [0, 0, i === 0 ? -1 : 1] as [number, number, number],
+      triangle_count: 1000,
+      positions: makeDemoBox(0, 0, i * 80, i * 80 + 80, 36, 26),
+      bbox_min: [-36, -26, i * 80] as [number, number, number],
+      bbox_max: [36, 26, i * 80 + 80] as [number, number, number],
+      color_hex: i === 0 ? "#e6a23c" : "#3c8de6",
+    }));
+    return {
+      part_count: 2,
+      color_count: 2,
+      merged_patch_count: 0,
+      unjointed_patch_count: 0,
+      all_watertight: true,
+      warnings: [],
+      reports: [],
+      preview_parts: parts,
+    };
+  }
+  return invoke<ColorSplitResponseDto>("split_by_color_cmd", { params });
+}
+
 export async function splitMulti(
   cuts: CutSpecDto[],
   arrangePlate: boolean,
@@ -166,6 +225,7 @@ export async function splitMulti(
 export async function exportSplit(
   outPath: string | null,
   launchSolidcraft: boolean,
+  smooth = true,
 ): Promise<ActionOutcomeDto> {
   if (!isTauriRuntime()) {
     return {
@@ -176,7 +236,7 @@ export async function exportSplit(
       paths: [],
     };
   }
-  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft });
+  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth });
 }
 
 export async function computeCost(
@@ -337,7 +397,7 @@ const MOCK_ENV: EnvironmentDto = {
     { name: "Goku+bust.3mf", path: "demo://Goku+bust.3mf", ext: "3mf", size_mb: 14.2 },
     { name: "Comb_Gia_Han.3mf", path: "demo://Comb_Gia_Han.3mf", ext: "3mf", size_mb: 2.1 },
   ],
-  app_version: "0.4.0",
+  app_version: "0.4.1",
 };
 
 function buildMockLoadResponse(path: string): LoadModelResponse {
@@ -350,6 +410,7 @@ function buildMockLoadResponse(path: string): LoadModelResponse {
   return {
     file_path: path,
     file_name: fileName,
+    color_count: path.toLowerCase().includes("dog") ? 2 : 1,
     is_3mf: true,
     mesh_summary: {
       part_count: 1,

@@ -29,7 +29,9 @@ import {
   revealPath,
   runSlicer,
   savePrices,
+  splitByColor,
   splitMulti,
+  strokeToCut,
   suggestCuts,
 } from "./lib/api";
 import { COPY } from "./lib/i18n";
@@ -42,13 +44,16 @@ import {
   type LoadModelResponse,
   type PowerSettings,
   type PresetRequest,
+  type SmallPatchPolicy,
   type SplitRequestDto,
   type MultiSplitResponseDto,
   type ThemeMode,
   type UpdateInfoDto,
+  type ViewportTool,
   type WorkflowTab,
 } from "./lib/types";
 import { Viewport3D } from "./components/Viewport3D";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   InvoraLogoMark,
   StudioButton,
@@ -79,6 +84,7 @@ export function App() {
     return saved === "dark" ? "dark" : "light";
   });
   const [activeTab, setActiveTab] = useState<WorkflowTab>("analyze");
+  const [exportSmooth, setExportSmooth] = useState(true);
   const [env, setEnv] = useState<EnvironmentDto | null>(null);
 
   const [req, setReq] = useState<PresetRequest>(DEFAULT_PRESET_REQUEST);
@@ -87,9 +93,14 @@ export function App() {
 
   const [model, setModel] = useState<LoadModelResponse | null>(null);
   const [splitResult, setSplitResult] = useState<MultiSplitResponseDto | null>(null);
+  const [smallPatchPolicy, setSmallPatchPolicy] = useState<SmallPatchPolicy>("separate_unjointed");
   const [cutSpecs, setCutSpecs] = useState<CutSpecDto[]>([]);
   const [selectedCutId, setSelectedCutId] = useState<number | null>(null);
-  const [pickMode, setPickMode] = useState(false);
+  const [tool, setTool] = useState<ViewportTool>("orbit");
+  const [cutHistory, setCutHistory] = useState<CutSpecDto[][]>([]);
+  const cutsRef = useRef<CutSpecDto[]>([]);
+  cutsRef.current = cutSpecs;
+  const lastEditRef = useRef<{ id: number; at: number } | null>(null);
   const cutSeq = useRef(1);
   const [showSplitView, setShowSplitView] = useState(false);
   const [explodeMm, setExplodeMm] = useState(0);
@@ -108,6 +119,20 @@ export function App() {
   const toastSeq = useRef(1);
 
   const t = COPY[lang];
+
+  // Single entry point for every cutSpecs mutation so Undo covers all of them.
+  const mutateCuts = useCallback((fn: (prev: CutSpecDto[]) => CutSpecDto[], coalesceId?: number) => {
+    const prev = cutsRef.current;
+    const now = Date.now();
+    const last = lastEditRef.current;
+    const coalesce = coalesceId != null && last?.id === coalesceId && now - last.at < 800;
+    lastEditRef.current = coalesceId != null ? { id: coalesceId, at: now } : null;
+    const next = fn(prev);
+    cutsRef.current = next;
+    if (!coalesce) setCutHistory((h) => [...h.slice(-49), prev]);
+    setCutSpecs(next);
+    setSplitResult(null);
+  }, []);
 
   const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
     const id = toastSeq.current++;
@@ -166,22 +191,22 @@ export function App() {
       setLoading(true);
       setSplitResult(null);
       setCutSpecs([]);
+      setCutHistory([]);
       setSelectedCutId(null);
-      setPickMode(false);
+      setTool("orbit");
       setShowSplitView(false);
       setExplodeMm(0);
       try {
         const res = await loadModel(filePath, req, power);
         setModel(res);
-        const h = res.analysis ? res.analysis.bbox_mm.size_z : res.mesh_summary.bbox_mm[2];
+        const h = res.analysis
+          ? (res.analysis.bbox_mm?.z ?? res.analysis.bbox_mm?.size_z ?? res.mesh_summary.bbox_mm[2])
+          : res.mesh_summary.bbox_mm[2];
         setSplitParams((p) => ({ ...p, z_mm: Math.max(8, Math.round(h * 0.5)) }));
         if (res.bundle?.effective.preset_name) {
           setReq((prev) => ({ ...prev, preset_name: null }));
         }
-        pushToast(
-          "ok",
-          lang === "vi" ? `Đã nạp ${res.file_name}` : `Loaded ${res.file_name}`,
-        );
+        pushToast("ok", COPY[lang].loaded(res.file_name));
       } catch (err) {
         pushToast("err", String(err));
       } finally {
@@ -233,7 +258,7 @@ export function App() {
         void handleBrowse();
         return;
       }
-      if (e.key === "Escape") setPickMode(false);
+      if (e.key === "Escape" && !e.defaultPrevented) setTool("orbit");
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
       const map: Record<string, WorkflowTab> = {
@@ -322,11 +347,11 @@ export function App() {
       const bmax = model?.mesh_summary.bbox_max ?? [0, 0, 0];
       const halfX = Math.max((bmax[0] - bmin[0]) / 2, 1);
       const lateral = Math.abs(p[0] - (bmin[0] + bmax[0]) / 2) > halfX * 0.45;
-      setCutSpecs((prev) => [
+      mutateCuts((prev) => [
         ...prev,
         {
           id,
-          label: `${lang === "vi" ? "Vùng cắt" : "Cut"} #${id}`,
+          label: `${COPY[lang].cutLabel.zone} #${id}`,
           origin: p,
           normal: lateral ? [1, 0, 0] : [0, 0, 1],
           radius_mm: 20,
@@ -339,24 +364,108 @@ export function App() {
         },
       ]);
       setSelectedCutId(id);
-      setSplitResult(null);
     },
-    [model, lang, splitParams],
+    [model, lang, splitParams, mutateCuts],
   );
+
+  const handleSetTool = useCallback((next: ViewportTool) => {
+    setTool(next);
+    if (next !== "orbit") setShowSplitView(false);
+  }, []);
+
+  const handleUndoCuts = useCallback(() => {
+    setCutHistory((h) => {
+      if (h.length === 0) return h;
+      const prev = h[h.length - 1];
+      cutsRef.current = prev;
+      setCutSpecs(prev);
+      setSelectedCutId((cur) => (prev.some((c) => c.id === cur) ? cur : null));
+      setSplitResult(null);
+      lastEditRef.current = null;
+      return h.slice(0, -1);
+    });
+  }, []);
+
+  const handleClearCuts = useCallback(() => {
+    mutateCuts(() => []);
+    setSelectedCutId(null);
+  }, [mutateCuts]);
+
+  const handleAddPlane = useCallback(() => {
+    const id = cutSeq.current++;
+    const bmin = model?.mesh_summary.bbox_min ?? [0, 0, 0];
+    const bmax = model?.mesh_summary.bbox_max ?? [0, 0, 0];
+    mutateCuts((prev) => [
+      ...prev,
+      {
+        id,
+        label: `${COPY[lang].cutLabel.plane} #${id}`,
+        origin: [(bmin[0] + bmax[0]) / 2, (bmin[1] + bmax[1]) / 2, (bmin[2] + bmax[2]) / 2],
+        normal: [0, 0, 1],
+        radius_mm: null,
+        joint: splitParams.joint,
+        radial_clear: splitParams.radial_clear,
+        axial_clear: splitParams.axial_clear,
+        chamfer: splitParams.chamfer,
+        min_wall: splitParams.min_wall,
+        enabled: true,
+      },
+    ]);
+    setSelectedCutId(id);
+    setShowSplitView(false);
+  }, [model, lang, splitParams, mutateCuts]);
+
+  const handleBrushStroke = useCallback(
+    async (
+      points: [number, number, number][],
+      normals: [number, number, number][],
+      viewDir: [number, number, number],
+      closedContour = true,
+    ) => {
+      try {
+        const spec = await strokeToCut(points, normals, viewDir, closedContour);
+        const id = cutSeq.current++;
+        mutateCuts((prev) => [
+          ...prev,
+          {
+            ...spec,
+            id,
+            label: `${COPY[lang].cutLabel.brush} #${id}`,
+            stroke: points,
+            stroke_normals: normals,
+            closed_contour: closedContour,
+            joint: splitParams.joint,
+            radial_clear: splitParams.radial_clear,
+            axial_clear: splitParams.axial_clear,
+            chamfer: splitParams.chamfer,
+            min_wall: splitParams.min_wall,
+            enabled: true,
+          },
+        ]);
+        setSelectedCutId(id);
+      } catch (err) {
+        pushToast("err", String(err));
+      }
+    },
+    [lang, splitParams, mutateCuts, pushToast],
+  );
+
+  const handleBrushTooShort = useCallback(() => {
+    pushToast("err", COPY[lang].toast.strokeTooShort);
+  }, [lang, pushToast]);
 
   const handleAutoSuggest = useCallback(async () => {
     try {
       const cuts = await suggestCuts();
       cutSeq.current = Math.max(cutSeq.current, ...cuts.map((c) => c.id + 1));
-      setCutSpecs(cuts);
+      mutateCuts(() => cuts);
       setSelectedCutId(cuts[0]?.id ?? null);
-      setSplitResult(null);
       setShowSplitView(false);
-      setPickMode(false);
+      setTool("orbit");
     } catch (err) {
       pushToast("err", String(err));
     }
-  }, [pushToast]);
+  }, [pushToast, mutateCuts]);
 
   const handleRunMultiSplit = useCallback(async () => {
     if (!model) return;
@@ -370,12 +479,9 @@ export function App() {
       const res = await splitMulti(cuts, splitParams.arrange_plate);
       setSplitResult(res);
       setShowSplitView(true);
-      setPickMode(false);
+      setTool("orbit");
       setExplodeMm(splitParams.arrange_plate ? 0 : 18);
-      pushToast(
-        "ok",
-        lang === "vi" ? `Đã cắt thành ${res.part_count} mảnh.` : `Split into ${res.part_count} parts.`,
-      );
+      pushToast("ok", COPY[lang].toast.splitDone(res.part_count));
     } catch (err) {
       pushToast("err", String(err));
     } finally {
@@ -383,22 +489,47 @@ export function App() {
     }
   }, [model, cutSpecs, splitParams, lang, pushToast]);
 
+  const handleSplitByColor = useCallback(async () => {
+    if (!model) return;
+    setSplitting(true);
+    try {
+      const res = await splitByColor({
+        joint: splitParams.joint,
+        radial_clear: splitParams.radial_clear,
+        axial_clear: splitParams.axial_clear,
+        chamfer: splitParams.chamfer,
+        min_wall: splitParams.min_wall,
+        arrange_plate: splitParams.arrange_plate,
+        small_patch_policy: smallPatchPolicy,
+      });
+      setSplitResult(res);
+      setShowSplitView(true);
+      setTool("orbit");
+      setExplodeMm(splitParams.arrange_plate ? 0 : 18);
+      pushToast("ok", COPY[lang].toast.splitDone(res.part_count));
+    } catch (err) {
+      pushToast("err", String(err));
+    } finally {
+      setSplitting(false);
+    }
+  }, [model, splitParams, smallPatchPolicy, lang, pushToast]);
+
   const handleExportSplit = useCallback(
     async (launchSolidcraft: boolean) => {
       try {
         let outPath: string | null = null;
         if (!launchSolidcraft && model) {
           const stem = model.file_name.replace(/\.[^.]+$/, "");
-          outPath = await pickSavePath(`${stem}_split.3mf`, "3mf");
+          outPath = await pickSavePath(`${stem}_split.3mf`, ["3mf", "stl"]);
           if (!outPath) return;
         }
-        const res = await exportSplit(outPath, launchSolidcraft);
+        const res = await exportSplit(outPath, launchSolidcraft, exportSmooth);
         pushToast("ok", res.message);
       } catch (err) {
         pushToast("err", String(err));
       }
     },
-    [model, pushToast],
+    [model, pushToast, exportSmooth],
   );
 
   const handleRunSlicer = useCallback(async () => {
@@ -407,7 +538,7 @@ export function App() {
     try {
       const [metrics, cost] = await runSlicer(req, power);
       setModel((prev) => (prev ? { ...prev, slicer_metrics: metrics, cost } : prev));
-      pushToast("ok", lang === "vi" ? "Đã cập nhật số liệu thực tế từ Slicer CLI." : "Updated from Slicer CLI.");
+      pushToast("ok", COPY[lang].toast.slicerDone);
     } catch (err) {
       pushToast("err", String(err));
     } finally {
@@ -480,7 +611,7 @@ export function App() {
                 }}
               >
                 <FileBox className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--studio-accent)" }} />
-                <span className="truncate max-w-[240px]">{model.file_name}</span>
+                <span className="truncate max-w-[160px] lg:max-w-[240px]">{model.file_name}</span>
               </div>
               <StudioButton size="sm" variant="secondary" onClick={handleBrowse}>
                 <FolderOpen className="w-3.5 h-3.5" />
@@ -512,7 +643,7 @@ export function App() {
             </button>
           )}
           <div
-            className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
+            className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
             style={{
               background: "var(--studio-well)",
               color: "var(--studio-ink-secondary)",
@@ -554,7 +685,7 @@ export function App() {
               borderColor: "var(--studio-border)",
               color: "var(--studio-ink-secondary)",
             }}
-            aria-label="Toggle theme"
+            aria-label={t.toggleTheme}
           >
             {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
           </button>
@@ -564,6 +695,8 @@ export function App() {
       {/* Main Studio Body: 3D Viewport + Right Inspector */}
       <main className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left/Center 3D Studio Viewport */}
+        <div className="relative flex-1 flex min-w-0 min-h-0">
+        <ErrorBoundary lang={lang} compact>
         <Viewport3D
           parts={model?.preview_parts ?? []}
           splitParts={splitResult?.preview_parts ?? null}
@@ -575,14 +708,22 @@ export function App() {
           cutPlaneZ={null}
           cutSpecs={activeTab === "split" ? cutSpecs : []}
           selectedCutId={selectedCutId}
-          pickMode={pickMode && activeTab === "split"}
+          tool={activeTab === "split" ? tool : "orbit"}
           onPickCutPoint={handlePickCutPoint}
+          onSelectCut={setSelectedCutId}
+          onUpdateCut={(id, patch) =>
+            mutateCuts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)), id)
+          }
+          onBrushStroke={(p, n, v, cc) => void handleBrushStroke(p, n, v, cc)}
+          onBrushTooShort={handleBrushTooShort}
           modelMinZ={modelMinZ}
           theme={theme}
           lang={lang}
           loading={loading}
-        >
-          {/* Welcome Empty State overlaid gently over the live 260mm build plate */}
+        />
+        </ErrorBoundary>
+
+          {/* Welcome Empty State: sibling of the viewport so a WebGL/viewport failure never hides it */}
           {!model && !loading && (
             <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
               <div
@@ -650,11 +791,11 @@ export function App() {
               </div>
             </div>
           )}
-        </Viewport3D>
+        </div>
 
         {/* Right Studio Inspector */}
         <aside
-          className="w-[410px] xl:w-[430px] shrink-0 flex flex-col border-l min-h-0"
+          className="w-[340px] lg:w-[410px] xl:w-[430px] shrink-0 flex flex-col border-l min-h-0"
           style={{
             background: "var(--studio-surface)",
             borderColor: "var(--studio-border)",
@@ -672,7 +813,8 @@ export function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="studio-btn flex flex-col items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[11px] font-medium"
+                  title={tab.label}
+                  className="studio-btn flex flex-col items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] lg:text-[11px] font-medium"
                   style={{
                     background: active ? "var(--studio-accent-soft)" : "transparent",
                     color: active ? "var(--studio-accent-ink)" : "var(--studio-ink-secondary)",
@@ -699,21 +841,50 @@ export function App() {
                 onApplyUpdate={() => void handleApplyUpdate()}
               />
             ) : !model ? (
-              <div className="h-full flex flex-col items-center justify-center text-center px-4 space-y-3">
+              <div className="h-full flex flex-col items-center justify-center text-center px-2 space-y-4">
                 <div
                   className="w-10 h-10 rounded-xl flex items-center justify-center"
                   style={{ background: "var(--studio-well)", color: "var(--studio-ink-muted)" }}
                 >
-                  <FileBox className="w-5 h-5" />
+                  {tabItems.find((x) => x.id === activeTab)?.icon ?? <FileBox className="w-5 h-5" />}
                 </div>
                 <div className="space-y-1">
                   <div className="text-sm font-semibold" style={{ color: "var(--studio-ink)" }}>
                     {t.noFile}
                   </div>
                   <p className="text-xs leading-relaxed" style={{ color: "var(--studio-ink-muted)" }}>
-                    {t.dropSubtitle}
+                    {t.emptyGuide[activeTab] || t.dropSubtitle}
                   </p>
                 </div>
+                <StudioButton variant="primary" className="w-full py-2" onClick={handleBrowse}>
+                  <FolderOpen className="w-4 h-4" />
+                  {t.browseBtn}
+                </StudioButton>
+                {env && env.samples.length > 0 && (
+                  <div className="w-full space-y-1.5 text-left">
+                    <div className="text-[11.5px] font-medium" style={{ color: "var(--studio-ink-muted)" }}>
+                      {t.quickSamples}
+                    </div>
+                    {env.samples.slice(0, 3).map((s) => (
+                      <button
+                        key={s.path}
+                        type="button"
+                        onClick={() => void handleOpenPath(s.path)}
+                        className="studio-btn w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs text-left"
+                        style={{
+                          background: "var(--studio-well)",
+                          borderColor: "var(--studio-border)",
+                          color: "var(--studio-ink)",
+                        }}
+                      >
+                        <span className="truncate font-medium">{s.name}</span>
+                        <span className="font-mono-num text-[11px] shrink-0" style={{ color: "var(--studio-ink-muted)" }}>
+                          {s.size_mb} MB
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : activeTab === "analyze" ? (
               <AnalyzeTab model={model} lang={lang} onNavigate={setActiveTab} />
@@ -735,24 +906,33 @@ export function App() {
                 params={splitParams}
                 cuts={cutSpecs}
                 selectedCutId={selectedCutId}
-                pickMode={pickMode}
+                tool={tool}
+                modelBounds={{ min: model.mesh_summary.bbox_min, max: model.mesh_summary.bbox_max }}
+                canUndo={cutHistory.length > 0}
                 result={splitResult}
                 splitting={splitting}
+                colorCount={model.color_count}
+                smallPatchPolicy={smallPatchPolicy}
+                onChangeSmallPatchPolicy={setSmallPatchPolicy}
+                onSplitByColor={() => void handleSplitByColor()}
                 lang={lang}
                 onUpdateParams={(p) => setSplitParams((prev) => ({ ...prev, ...p }))}
-                onTogglePick={() => setPickMode((v) => !v)}
+                onSetTool={handleSetTool}
+                onAddPlane={handleAddPlane}
+                onUndo={handleUndoCuts}
+                onClearCuts={handleClearCuts}
                 onAutoSuggest={() => void handleAutoSuggest()}
                 onSelectCut={setSelectedCutId}
-                onUpdateCut={(id, patch) => {
-                  setCutSpecs((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
-                  setSplitResult(null);
-                }}
+                onUpdateCut={(id, patch) =>
+                  mutateCuts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)), id)
+                }
                 onRemoveCut={(id) => {
-                  setCutSpecs((prev) => prev.filter((c) => c.id !== id));
+                  mutateCuts((prev) => prev.filter((c) => c.id !== id));
                   setSelectedCutId((cur) => (cur === id ? null : cur));
-                  setSplitResult(null);
                 }}
                 onRunMultiSplit={() => void handleRunMultiSplit()}
+                exportSmooth={exportSmooth}
+                onChangeExportSmooth={setExportSmooth}
                 onExport3mf={() => void handleExportSplit(false)}
                 onOpenSolidcraft={() => void handleExportSplit(true)}
               />

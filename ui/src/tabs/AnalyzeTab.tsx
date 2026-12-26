@@ -24,9 +24,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
   const a = model.analysis;
   const m = model.mesh_summary;
 
-  const sx = a ? a.bbox_mm.size_x : m.bbox_mm[0];
-  const sy = a ? a.bbox_mm.size_y : m.bbox_mm[1];
-  const sz = a ? a.bbox_mm.size_z : m.bbox_mm[2];
+  const sx = a ? (a.bbox_mm?.x ?? a.bbox_mm?.size_x ?? m.bbox_mm[0]) : m.bbox_mm[0];
+  const sy = a ? (a.bbox_mm?.y ?? a.bbox_mm?.size_y ?? m.bbox_mm[1]) : m.bbox_mm[1];
+  const sz = a ? (a.bbox_mm?.z ?? a.bbox_mm?.size_z ?? m.bbox_mm[2]) : m.bbox_mm[2];
   const fits = sx <= 260 && sy <= 260 && sz <= 255;
 
   return (
@@ -119,7 +119,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
             {t.overhang}
           </div>
           <div className="font-mono-num text-[15px] font-semibold mt-1" style={{ color: "var(--studio-ink)" }}>
-            {a ? Math.round(a.overhangs.area_over_55_mm2).toLocaleString("en-US") : "—"}
+            {a
+              ? Math.round(
+                  a.overhangs?.area_over_55_mm2 ??
+                    ((a.overhangs?.true_overhang_55_65_mm2 ?? 0) +
+                      (a.overhangs?.true_overhang_65_plus_mm2 ?? 0)),
+                ).toLocaleString("en-US")
+              : "—"}
             {a && (
               <span className="text-[11px] font-normal ml-1" style={{ color: "var(--studio-ink-muted)" }}>
                 mm²
@@ -133,9 +139,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
             {t.colors}
           </div>
           <div className="font-mono-num text-[15px] font-semibold mt-1" style={{ color: "var(--studio-ink)" }}>
-            {a ? a.colors.distinct_colors : 1}
+            {a ? (a.color_analysis?.body_or_extruder_count ?? a.colors?.distinct_colors ?? 1) : 1}
             <span className="text-[11px] font-normal ml-1.5" style={{ color: "var(--studio-ink-muted)" }}>
-              {a ? `${a.colors.estimated_swaps} ${t.swaps}` : "mesh"}
+              {a
+                ? `${a.color_analysis?.estimated_swaps ?? a.colors?.estimated_swaps ?? 0} ${t.swaps}`
+                : t.meshOnly}
             </span>
           </div>
         </div>
@@ -173,12 +181,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
 
       {/* Quick Cost Snapshot */}
       <div
-        className="flex items-center justify-between px-3.5 py-3 rounded-xl border"
+        className="flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl border"
         style={{ borderColor: "var(--studio-border)" }}
       >
-        <div>
+        <div className="min-w-0">
           <div className="text-[11.5px]" style={{ color: "var(--studio-ink-muted)" }}>
-            {lang === "vi" ? "Ước tính nhanh (nhựa + điện)" : "Quick estimate (filament + power)"}
+            {t.quickEstimate}
           </div>
           <div className="font-mono-num text-sm font-semibold mt-0.5" style={{ color: "var(--studio-ink)" }}>
             {formatVnd(model.cost.total_vnd)}
@@ -190,7 +198,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
         <button
           type="button"
           onClick={() => onNavigate("cost")}
-          className="studio-btn p-1.5 rounded-lg"
+          aria-label={t.openCost}
+          title={t.openCost}
+          className="studio-btn p-1.5 rounded-lg shrink-0"
           style={{ color: "var(--studio-ink-secondary)" }}
         >
           <ArrowRight className="w-4 h-4" />
@@ -198,7 +208,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
       </div>
 
       {/* Next step CTAs */}
-      <div className="grid grid-cols-2 gap-2.5 pt-1">
+      <div className="grid grid-cols-2 gap-2.5 pt-1 [&>button]:leading-tight [&>button]:text-center">
         <StudioButton variant="primary" onClick={() => onNavigate("preset")}>
           <Sliders className="w-3.5 h-3.5" />
           {t.goPreset}

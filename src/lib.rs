@@ -1,5 +1,7 @@
 pub mod analyzer;
 pub mod costing;
+pub mod color_split;
+pub(crate) mod contour_cut;
 pub mod installer;
 pub mod mesh;
 pub mod preset;
@@ -22,7 +24,10 @@ pub use installer::{
     install_filament_preset, install_process_preset, resolve_filament_base_id, resolve_inherits,
     reveal_in_explorer, CrealityEnv, InstallReport,
 };
-pub use mesh::{load_parts, write_3mf, Mesh, PartMesh};
+pub use color_split::{split_by_color, ColorSplitParams, ColorSplitPart, ColorSplitResult, SmallPatchPolicy};
+pub use mesh::{
+    load_colored_parts, load_parts, write_3mf, write_3mf_colored, write_stl_binary, ColorPaletteItem, ColoredPart, LoadedModelColors, Mesh, PartMesh,
+};
 pub use preview3d::{OrbitCamera, PreviewPart, Viewport3D};
 pub use preset::{
     estimate_cost, generate_companion_filament_preset, generate_process_preset,
@@ -37,7 +42,8 @@ pub use slicer::{
 };
 pub use solidcraft::{export_and_launch_solidcraft, find_solidcraft, SolidCraftLaunchOutcome};
 pub use splitter::{
-    arrange_for_plate, split, split_multi, split_parts, split_plane_only, suggest_cuts, CutSpec, JointKind,
+    arrange_for_plate, cut_from_stroke, split, split_contour_cut, split_multi, split_multi_ex, split_parts, split_plane_only,
+    suggest_cuts, ContourCut, CutSpec, JointKind, MultiCutItem,
     JointSite, MultiSplitPart, MultiSplitResult, SplitMode, SplitParams, SplitReport, SplitResult,
 };
 pub use validator::{

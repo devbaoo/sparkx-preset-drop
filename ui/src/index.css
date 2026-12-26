@@ -106,6 +106,16 @@ body,
   user-select: none;
 }
 
+.studio-btn:not(:disabled) {
+  cursor: pointer;
+}
+.studio-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+.dark .studio-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
 .studio-btn:active:not(:disabled) {
   transform: scale(0.97);
 }

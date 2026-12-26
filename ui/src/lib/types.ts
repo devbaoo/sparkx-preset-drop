@@ -1,6 +1,7 @@
 export type Lang = "vi" | "en";
 export type ThemeMode = "light" | "dark";
-export type WorkflowTab = "analyze" | "preset" | "split" | "cost" | "install";
+export type ViewportTool = "orbit" | "pick" | "brush";
+export type WorkflowTab ="analyze" | "preset" | "split" | "cost" | "install";
 
 export type Material =
   | "EnderPla"
@@ -172,6 +173,9 @@ export interface PreviewPartDto {
   positions: number[];
   bbox_min: [number, number, number];
   bbox_max: [number, number, number];
+  color_hex?: string | null;
+  vertex_colors?: number[] | null;
+  normals?: number[] | null;
 }
 
 export interface MeshSummaryDto {
@@ -186,9 +190,14 @@ export interface MeshSummaryDto {
 
 export interface AnalysisReport {
   bbox_mm: {
-    size_x: number;
-    size_y: number;
-    size_z: number;
+    x?: number;
+    y?: number;
+    z?: number;
+    z_min?: number;
+    z_max?: number;
+    size_x?: number;
+    size_y?: number;
+    size_z?: number;
     min_x?: number;
     max_x?: number;
     min_y?: number;
@@ -197,14 +206,24 @@ export interface AnalysisReport {
     max_z?: number;
   };
   volume_cm3: number;
-  total_triangles: number;
+  triangle_count?: number;
+  total_triangles?: number;
   overhangs: {
-    area_over_45_mm2: number;
-    area_over_55_mm2: number;
-    area_over_65_mm2: number;
+    area_over_45_mm2?: number;
+    area_over_55_mm2?: number;
+    area_over_65_mm2?: number;
+    true_overhang_45_55_mm2?: number;
+    true_overhang_55_65_mm2?: number;
+    true_overhang_65_plus_mm2?: number;
     needs_support: boolean;
   };
-  colors: {
+  color_analysis?: {
+    body_or_extruder_count: number;
+    estimated_swaps: number;
+    color_mode: string;
+    has_paint_color?: boolean;
+  };
+  colors?: {
     distinct_colors: number;
     estimated_swaps: number;
     color_mode: string;
@@ -286,6 +305,7 @@ export interface LoadModelResponse {
   slicer_metrics: SlicerMetrics | null;
   cost: CostBreakdown;
   preview_parts: PreviewPartDto[];
+  color_count?: number;
 }
 
 export interface SplitRequestDto {
@@ -346,6 +366,34 @@ export interface CutSpecDto {
   chamfer: number;
   min_wall: number;
   enabled: boolean;
+  /** Frontend-only: the painted stroke (CAD coords) this cut came from. The Rust DTO ignores it. */
+  stroke?: [number, number, number][];
+  closed_contour?: boolean;
+  allow_unjointed?: boolean;
+  stroke_normals?: [number, number, number][];
+}
+
+export type SmallPatchPolicy = "separate_unjointed" | "merge_adjacent";
+
+export interface ColorSplitRequestDto {
+  joint: "tapered" | "keyed" | "dovetail";
+  radial_clear: number;
+  axial_clear: number;
+  chamfer: number;
+  min_wall: number;
+  arrange_plate: boolean;
+  small_patch_policy: SmallPatchPolicy;
+}
+
+export interface ColorSplitResponseDto {
+  part_count: number;
+  color_count: number;
+  merged_patch_count: number;
+  unjointed_patch_count: number;
+  all_watertight: boolean;
+  warnings: string[];
+  reports: SplitReportDto[];
+  preview_parts: PreviewPartDto[];
 }
 
 export interface MultiSplitResponseDto {

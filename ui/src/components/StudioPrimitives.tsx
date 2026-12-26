@@ -116,12 +116,12 @@ export const SliderRow: React.FC<{
   hint?: string;
 }> = ({ label, valueLabel, min, max, step, value, onChange, hint }) => (
   <div className="space-y-1.5">
-    <div className="flex items-center justify-between gap-2">
-      <span className="text-xs font-medium" style={{ color: "var(--studio-ink-secondary)" }}>
+    <div className="flex items-start justify-between gap-2">
+      <span className="min-w-0 text-xs font-medium leading-tight py-0.5" style={{ color: "var(--studio-ink-secondary)" }}>
         {label}
       </span>
       <span
-        className="font-mono-num text-xs font-medium px-2 py-0.5 rounded-md"
+        className="font-mono-num text-xs font-medium px-2 py-0.5 rounded-md shrink-0 text-right"
         style={{ background: "var(--studio-well)", color: "var(--studio-ink)" }}
       >
         {valueLabel}

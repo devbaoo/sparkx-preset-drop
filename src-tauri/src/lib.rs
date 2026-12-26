@@ -1,10 +1,12 @@
 use glam::Vec3;
 use invora_print_studio::{
     analyze_3mf, compute_cost_breakdown, discover_creality_env, discover_slicer,
-    export_and_launch_solidcraft, export_next_to_3mf, export_preset_json, filament_catalog,
+    cut_from_stroke, export_and_launch_solidcraft, load_colored_parts, split_by_color, split_multi_ex,
+    write_3mf_colored, write_stl_binary, ColorPaletteItem, ColorSplitParams, ColorSplitPart, ContourCut, LoadedModelColors,
+    MultiCutItem, SmallPatchPolicy, export_next_to_3mf, export_preset_json, filament_catalog,
     find_solidcraft, generate_companion_filament_preset, generate_process_preset,
-    install_filament_preset, install_process_preset, load_parts, parse_3mf_slicer_metadata,
-    reveal_in_explorer, slice_with_cli, split_multi, split_parts, suggest_cuts, write_3mf, AnalysisReport,
+    install_filament_preset, install_process_preset,parse_3mf_slicer_metadata,
+    reveal_in_explorer, slice_with_cli, split_parts, suggest_cuts, write_3mf, AnalysisReport,
     CalibrationStore, CostBreakdown, CostEstimate, CrealityEnv, CutSpec, GeneratedPresetBundle,
     JointKind, Material, Mesh, MultiSplitPart, PartMesh, PowerSettings, PresetRequest, PriceStore, SlicerBinary, SlicerMetrics, SplitMode,
     SplitParams, SplitReport, EVN_TARIFF_EFFECTIVE,
@@ -20,6 +22,8 @@ struct AppState {
     is_3mf: bool,
     parts: Vec<PartMesh>,
     split_out: Vec<PartMesh>,
+    colored_model: Option<LoadedModelColors>,
+    split_out_colors: Option<Vec<(u16, String)>>,
     analysis: Option<AnalysisReport>,
     slicer_metrics: Option<SlicerMetrics>,
     env: CrealityEnv,
@@ -35,6 +39,8 @@ impl Default for AppState {
             is_3mf: false,
             parts: Vec::new(),
             split_out: Vec::new(),
+            colored_model: None,
+            split_out_colors: None,
             analysis: None,
             slicer_metrics: None,
             env: discover_creality_env(),
@@ -87,6 +93,47 @@ pub struct PreviewPartDto {
     pub positions: Vec<f32>,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
+    pub color_hex: Option<String>,
+    /// Normalized RGB per vertex, same length as `positions`; only when the part has >1 colors.
+    pub vertex_colors: Option<Vec<f32>>,
+    /// Crease-angle (45°) smooth vertex normals, same length/layout as `positions`.
+    pub normals: Option<Vec<f32>>,
+}
+
+/// Area-weighted vertex normals per triangle corner, averaging only incident faces within 45° of the corner's own face.
+fn crease_normals(m: &Mesh) -> Vec<f32> {
+    use std::collections::HashMap;
+    let key = |v: Vec3| [(v.x * 1e4).round() as i32, (v.y * 1e4).round() as i32, (v.z * 1e4).round() as i32];
+    let fnorm: Vec<Vec3> = m
+        .t
+        .iter()
+        .map(|t| (m.v[t[1] as usize] - m.v[t[0] as usize]).cross(m.v[t[2] as usize] - m.v[t[0] as usize]))
+        .collect();
+    let mut at: HashMap<[i32; 3], Vec<u32>> = HashMap::with_capacity(m.v.len());
+    for (ti, t) in m.t.iter().enumerate() {
+        for &i in t {
+            let l = at.entry(key(m.v[i as usize])).or_default();
+            if l.last() != Some(&(ti as u32)) {
+                l.push(ti as u32);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(m.t.len() * 9);
+    for (ti, t) in m.t.iter().enumerate() {
+        let own = fnorm[ti].normalize_or_zero();
+        for &i in t {
+            let mut s = Vec3::ZERO;
+            for &tj in &at[&key(m.v[i as usize])] {
+                let f = fnorm[tj as usize];
+                if f.normalize_or_zero().dot(own) >= 0.707 {
+                    s += f;
+                }
+            }
+            let n = s.try_normalize().unwrap_or(own);
+            out.extend_from_slice(&[n.x, n.y, n.z]);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +176,7 @@ pub struct LoadModelResponse {
     pub slicer_metrics: Option<SlicerMetricsDto>,
     pub cost: CostBreakdown,
     pub preview_parts: Vec<PreviewPartDto>,
+    pub color_count: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,6 +242,14 @@ pub struct CutSpecDto {
     pub chamfer: f32,
     pub min_wall: f32,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Vec<[f32; 3]>>,
+    #[serde(default)]
+    pub closed_contour: bool,
+    #[serde(default)]
+    pub allow_unjointed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_normals: Option<Vec<[f32; 3]>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +291,10 @@ impl From<&CutSpec> for CutSpecDto {
             chamfer: c.chamfer,
             min_wall: c.min_wall,
             enabled: true,
+            stroke: None,
+            closed_contour: false,
+            allow_unjointed: false,
+            stroke_normals: None,
         }
     }
 }
@@ -274,21 +334,23 @@ fn build_multi_preview_parts(parts: &[MultiSplitPart]) -> Vec<PreviewPartDto> {
 fn preview_dtos<'a>(
     parts: impl Iterator<Item = (&'a PartMesh, Option<Vec3>)>,
 ) -> Vec<PreviewPartDto> {
-    const MAX_TRIS_PER_PART: usize = 80_000;
+    const MAX_TRIS_PER_PART: usize = 160_000;
     parts
         .enumerate()
         .map(|(part_index, (p, dir))| {
             let total = p.mesh.t.len();
-            let step = (total / MAX_TRIS_PER_PART).max(1);
-            let out_tris = (total + step - 1) / step;
-            let mut positions = Vec::with_capacity(out_tris * 9);
-            for (idx, tri) in p.mesh.t.iter().enumerate() {
-                if idx % step != 0 {
-                    continue;
-                }
-                let a = p.mesh.v[tri[0] as usize];
-                let b = p.mesh.v[tri[1] as usize];
-                let c = p.mesh.v[tri[2] as usize];
+            let decimated;
+            let m = if total > MAX_TRIS_PER_PART {
+                decimated = p.mesh.decimate_for_preview(MAX_TRIS_PER_PART);
+                &decimated
+            } else {
+                &p.mesh
+            };
+            let mut positions = Vec::with_capacity(m.t.len() * 9);
+            for tri in &m.t {
+                let a = m.v[tri[0] as usize];
+                let b = m.v[tri[1] as usize];
+                let c = m.v[tri[2] as usize];
                 positions.extend_from_slice(&[a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z]);
             }
             let (bmin, bmax) = p
@@ -306,8 +368,104 @@ fn preview_dtos<'a>(
                 positions,
                 bbox_min: [bmin.x, bmin.y, bmin.z],
                 bbox_max: [bmax.x, bmax.y, bmax.z],
+                color_hex: None,
+                vertex_colors: None,
+                normals: Some(crease_normals(m)),
             }
         })
+        .collect()
+}
+
+fn hex_to_rgb(hex: &str) -> [f32; 3] {
+    let h = hex.trim_start_matches('#');
+    let c = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(200) as f32 / 255.0;
+    [c(0), c(2), c(4)]
+}
+
+fn colored_preview_dto(
+    p: &PartMesh,
+    part_index: usize,
+    dir: Option<Vec3>,
+    tri_colors: &[u16],
+    palette: &[ColorPaletteItem],
+    fallback_hex: &str,
+) -> PreviewPartDto {
+    use std::borrow::Cow;
+    const MAX_TRIS_PER_PART: usize = 160_000;
+    let total = p.mesh.t.len();
+    let hex_of = |id: u16| {
+        palette.iter().find(|c| c.id == id).map(|c| c.hex.clone()).unwrap_or_else(|| fallback_hex.to_string())
+    };
+    let (m, cols): (Cow<Mesh>, Vec<u16>) = if total > MAX_TRIS_PER_PART {
+        if tri_colors.len() == total {
+            let (dm, dc) = p.mesh.decimate_for_preview_colored(tri_colors, MAX_TRIS_PER_PART);
+            (Cow::Owned(dm), dc)
+        } else {
+            (Cow::Owned(p.mesh.decimate_for_preview(MAX_TRIS_PER_PART)), Vec::new())
+        }
+    } else {
+        (Cow::Borrowed(&p.mesh), if tri_colors.len() == total { tri_colors.to_vec() } else { Vec::new() })
+    };
+    let mut positions = Vec::with_capacity(m.t.len() * 9);
+    for tri in &m.t {
+        for &i in tri {
+            let v = m.v[i as usize];
+            positions.extend_from_slice(&[v.x, v.y, v.z]);
+        }
+    }
+    let multi = cols.len() == m.t.len() && cols.iter().any(|&c| c != cols[0]);
+    let (color_hex, vertex_colors) = if multi {
+        let mut vc = Vec::with_capacity(positions.len());
+        for &c in &cols {
+            let rgb = hex_to_rgb(&hex_of(c));
+            for _ in 0..3 {
+                vc.extend_from_slice(&rgb);
+            }
+        }
+        (Some(fallback_hex.to_string()), Some(vc))
+    } else {
+        (Some(cols.first().map(|&c| hex_of(c)).unwrap_or_else(|| fallback_hex.to_string())), None)
+    };
+    let (bmin, bmax) = p.mesh.bbox().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let is_part_b = p.name.ends_with("_B");
+    let dir = dir.unwrap_or(if is_part_b { Vec3::Z } else { Vec3::ZERO });
+    PreviewPartDto {
+        name: p.name.clone(),
+        is_part_b,
+        part_index,
+        explode_dir: dir.to_array(),
+        triangle_count: total,
+        positions,
+        bbox_min: bmin.to_array(),
+        bbox_max: bmax.to_array(),
+        color_hex,
+        vertex_colors,
+        normals: Some(crease_normals(&m)),
+    }
+}
+
+fn build_colored_preview_parts(model: &LoadedModelColors) -> Vec<PreviewPartDto> {
+    model
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, cp)| {
+            let fb = model
+                .palette
+                .iter()
+                .find(|c| c.id == cp.default_color_id)
+                .map(|c| c.hex.as_str())
+                .unwrap_or("#D8D3C6");
+            colored_preview_dto(&cp.part, i, None, &cp.tri_colors, &model.palette, fb)
+        })
+        .collect()
+}
+
+fn build_split_color_preview_parts(parts: &[ColorSplitPart]) -> Vec<PreviewPartDto> {
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| colored_preview_dto(&p.part, i, Some(p.explode_dir), &[], &[], &p.color_hex))
         .collect()
 }
 
@@ -562,17 +720,27 @@ async fn load_model(
     // Run heavy mesh / 3MF analysis off the main thread
     let pb_clone = pb.clone();
     let req_clone = req.clone();
-    let (is_3mf, parts, analysis, metrics, bundle_res, preview_parts, mesh_summary) =
+    let (is_3mf, parts, analysis, metrics, bundle_res, preview_parts, mesh_summary, colored, color_count) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let is_3mf = pb_clone
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
-            let parts = load_parts(&pb_clone)?;
+            let colored = load_colored_parts(&pb_clone)?;
+            let parts: Vec<PartMesh> = colored.parts.iter().map(|c| c.part.clone()).collect();
+            let mut ids = std::collections::BTreeSet::new();
+            for c in &colored.parts {
+                if c.tri_colors.is_empty() {
+                    ids.insert(c.default_color_id);
+                } else {
+                    ids.extend(c.tri_colors.iter().copied());
+                }
+            }
+            let color_count = ids.len();
             let mesh_summary = summarize_parts(&parts);
-            let preview_parts = build_preview_parts(&parts);
+            let preview_parts = build_colored_preview_parts(&colored);
             if !is_3mf {
-                return Ok((false, parts, None, None, None, preview_parts, mesh_summary));
+                return Ok((false, parts, None, None, None, preview_parts, mesh_summary, colored, color_count));
             }
             let analysis = analyze_3mf(&pb_clone, req_clone.material.process_class(), 0.4, None)?;
             let metrics = parse_3mf_slicer_metadata(&pb_clone);
@@ -585,6 +753,8 @@ async fn load_model(
                 bundle_res,
                 preview_parts,
                 mesh_summary,
+                colored,
+                color_count,
             ))
         })
         .await
@@ -600,7 +770,9 @@ async fn load_model(
     st.current_file = Some(pb.clone());
     st.is_3mf = is_3mf;
     st.parts = parts;
+    st.colored_model = Some(colored);
     st.split_out.clear();
+    st.split_out_colors = None;
     st.analysis = analysis.clone();
     st.slicer_metrics = metrics.clone();
 
@@ -622,6 +794,7 @@ async fn load_model(
         slicer_metrics: metrics.as_ref().map(SlicerMetricsDto::from),
         cost,
         preview_parts,
+        color_count,
     })
 }
 
@@ -766,6 +939,7 @@ async fn split_model_cmd(
     let part_count = split_out.len();
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
     st.split_out = split_out;
+    st.split_out_colors = None;
 
     Ok(SplitResponseDto {
         report: report_dto,
@@ -775,9 +949,33 @@ async fn split_model_cmd(
 }
 
 #[tauri::command]
-fn suggest_cuts_cmd(state: State<'_, Mutex<AppState>>) -> Result<Vec<CutSpecDto>, String> {
+async fn suggest_cuts_cmd(state: State<'_, Mutex<AppState>>) -> Result<Vec<CutSpecDto>, String> {
+    let parts = state.lock().map_err(|_| "State lock poisoned")?.parts.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        suggest_cuts(&parts)
+            .iter()
+            .map(|c| CutSpecDto { allow_unjointed: true, ..CutSpecDto::from(c) })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Suggest task error: {e}"))
+}
+
+#[tauri::command]
+fn stroke_to_cut_cmd(
+    points: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    view_dir: [f32; 3],
+    closed_contour: Option<bool>,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<CutSpecDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
-    Ok(suggest_cuts(&st.parts).iter().map(CutSpecDto::from).collect())
+    let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+    let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
+    let spec = cut_from_stroke(&st.parts, &pts, &nrm, Vec3::from(view_dir))?;
+    let mut dto = CutSpecDto::from(&spec);
+    dto.closed_contour = closed_contour.unwrap_or(false);
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -793,15 +991,29 @@ async fn split_multi_cmd(
         }
         st.parts.clone()
     };
-    let specs: Vec<CutSpec> = cuts.into_iter().filter(|c| c.enabled).map(CutSpec::from).collect();
+    let items: Vec<MultiCutItem> = cuts
+        .into_iter()
+        .filter(|c| c.enabled)
+        .map(|c| {
+            if c.closed_contour && c.stroke.as_ref().is_some_and(|s| s.len() >= 3) {
+                let points = c.stroke.clone().unwrap_or_default().into_iter().map(Vec3::from).collect();
+                let normals = c.stroke_normals.clone().unwrap_or_default().into_iter().map(Vec3::from).collect();
+                MultiCutItem::Contour(ContourCut { spec: CutSpec::from(c), points, normals })
+            } else {
+                let allow_unjointed = c.allow_unjointed;
+                MultiCutItem::Plane { spec: CutSpec::from(c), allow_unjointed }
+            }
+        })
+        .collect();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        split_multi(&parts, &specs, arrange_plate, [260.0, 260.0, 255.0])
+        split_multi_ex(&parts, &items, arrange_plate, [260.0, 260.0, 255.0])
     })
     .await
     .map_err(|e| format!("Split task error: {e}"))??;
 
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
     st.split_out = res.parts.iter().map(|p| p.part.clone()).collect();
+    st.split_out_colors = None;
     Ok(MultiSplitResponseDto {
         part_count: res.parts.len(),
         all_watertight: res.all_watertight,
@@ -811,10 +1023,118 @@ async fn split_multi_cmd(
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ColorSplitRequestDto {
+    pub joint: String,
+    pub radial_clear: f32,
+    pub axial_clear: f32,
+    pub chamfer: f32,
+    pub min_wall: f32,
+    pub arrange_plate: bool,
+    #[serde(default)]
+    pub small_patch_policy: SmallPatchPolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColorSplitResponseDto {
+    pub part_count: usize,
+    pub color_count: usize,
+    pub merged_patch_count: usize,
+    pub unjointed_patch_count: usize,
+    pub all_watertight: bool,
+    pub warnings: Vec<String>,
+    pub reports: Vec<SplitReportDto>,
+    pub preview_parts: Vec<PreviewPartDto>,
+}
+
+#[tauri::command]
+async fn split_by_color_cmd(
+    params: ColorSplitRequestDto,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ColorSplitResponseDto, String> {
+    let model = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.colored_model.clone().ok_or("Chưa có mô hình nào để tách màu.")?
+    };
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let p = ColorSplitParams {
+            joint: joint_from_str(&params.joint),
+            radial_clear: params.radial_clear,
+            axial_clear: params.axial_clear,
+            chamfer: params.chamfer,
+            min_wall: params.min_wall,
+            arrange_plate: params.arrange_plate,
+            small_patch_policy: params.small_patch_policy,
+            ..ColorSplitParams::default()
+        };
+        split_by_color(&model, &p)
+    })
+    .await
+    .map_err(|e| format!("Split task error: {e}"))??;
+
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.split_out = res.parts.iter().map(|p| p.part.clone()).collect();
+    st.split_out_colors = Some(res.parts.iter().map(|p| (p.color_id, p.color_hex.clone())).collect());
+    Ok(ColorSplitResponseDto {
+        part_count: res.parts.len(),
+        color_count: res.color_count,
+        merged_patch_count: res.merged_patch_count,
+        unjointed_patch_count: res.unjointed_patch_count,
+        all_watertight: res.all_watertight,
+        warnings: res.warnings,
+        reports: res.reports.iter().map(split_report_to_dto).collect(),
+        preview_parts: build_split_color_preview_parts(&res.parts),
+    })
+}
+
+/// Windows-safe file-name fragment for a part name.
+fn sanitize_file_part(name: &str, i: usize) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let s = s.trim_end_matches(['.', ' ']);
+    if s.is_empty() { format!("part{i}") } else { s.to_string() }
+}
+
+/// Sanitized part name that is unique (case-insensitively) within `used`.
+fn unique_part_stem(raw: &str, idx: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let base = sanitize_file_part(raw, idx);
+    if used.insert(base.to_lowercase()) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|c| used.insert(c.to_lowercase()))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stems(names: &[&str]) -> Vec<String> {
+        let mut used = std::collections::HashSet::new();
+        names.iter().enumerate().map(|(i, n)| unique_part_stem(n, i, &mut used)).collect()
+    }
+
+    #[test]
+    fn part_stems_never_collide() {
+        for names in [&["part", "PART_2", "part"][..], &["a&b <one>", ""][..]] {
+            let s = stems(names);
+            let lower: std::collections::HashSet<_> = s.iter().map(|x| x.to_lowercase()).collect();
+            assert_eq!(lower.len(), s.len(), "{s:?}");
+            assert!(s.iter().all(|x| !x.is_empty() && !x.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])));
+        }
+        assert_eq!(stems(&["part", "PART_2", "part"]), ["part", "PART_2", "part_3"]);
+    }
+}
+
 #[tauri::command]
 fn export_split_cmd(
     out_path: Option<String>,
     launch_solidcraft: bool,
+    smooth: Option<bool>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<ActionOutcomeDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
@@ -832,11 +1152,42 @@ fn export_split_cmd(
     } else {
         std::env::temp_dir().join("invora_split.3mf")
     };
-    let refs: Vec<(&str, &Mesh)> = st
-        .split_out
-        .iter()
-        .map(|p| (p.name.as_str(), &p.mesh))
-        .collect();
+    let mut parts: Vec<PartMesh> = st.split_out.clone();
+    if smooth.unwrap_or(true) {
+        parts.iter_mut().for_each(|p| p.mesh.smooth_surface(4));
+    }
+    let refs: Vec<(&str, &Mesh)> = parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
+    let is_stl = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    if is_stl && !launch_solidcraft {
+        let mut paths = Vec::new();
+        if parts.len() == 1 {
+            write_stl_binary(&dest, &parts[0].mesh)?;
+        } else {
+            let mut all = Mesh::default();
+            for p in &parts {
+                let off = all.v.len() as u32;
+                all.v.extend_from_slice(&p.mesh.v);
+                all.t.extend(p.mesh.t.iter().map(|t| t.map(|i| i + off)));
+            }
+            write_stl_binary(&dest, &all)?;
+            let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+            let mut used = std::collections::HashSet::new();
+            for (i, p) in parts.iter().enumerate() {
+                let name = unique_part_stem(&p.name, i, &mut used);
+                let path = dir.join(format!("{stem}_{name}.stl"));
+                write_stl_binary(&path, &p.mesh)?;
+                paths.push(path.to_string_lossy().to_string());
+            }
+        }
+        paths.insert(0, dest.to_string_lossy().to_string());
+        let _ = reveal_in_explorer(&dest);
+        return Ok(ActionOutcomeDto {
+            ok: true,
+            message: format!("Đã xuất STL ({} file): {}", paths.len(), dest.display()),
+            paths,
+        });
+    }
     if launch_solidcraft {
         let outcome = export_and_launch_solidcraft(&refs, &dest, true)?;
         Ok(ActionOutcomeDto {
@@ -845,7 +1196,17 @@ fn export_split_cmd(
             paths: vec![outcome.exported_3mf.to_string_lossy().to_string()],
         })
     } else {
-        write_3mf(&dest, &refs)?;
+        match &st.split_out_colors {
+            Some(colors) if colors.len() == parts.len() => {
+                let cref: Vec<(&str, &Mesh, u16, &str)> = parts
+                    .iter()
+                    .zip(colors)
+                    .map(|(p, (id, hex))| (p.name.as_str(), &p.mesh, *id, hex.as_str()))
+                    .collect();
+                write_3mf_colored(&dest, &cref)?;
+            }
+            _ => write_3mf(&dest, &refs)?,
+        }
         let _ = reveal_in_explorer(&dest);
         Ok(ActionOutcomeDto {
             ok: true,
@@ -953,13 +1314,13 @@ fn parse_version(v: &str) -> (u64, u64, u64) {
     )
 }
 
-fn fetch_latest_release(repo: &str) -> Result<serde_json::Value, ureq::Error> {
+fn fetch_latest_release(repo: &str) -> Result<serde_json::Value, Box<ureq::Error>> {
     http_agent()
         .get(&format!("https://api.github.com/repos/{repo}/releases/latest"))
         .set("Accept", "application/vnd.github+json")
         .call()?
         .into_json::<serde_json::Value>()
-        .map_err(ureq::Error::from)
+        .map_err(|e| Box::new(ureq::Error::from(e)))
 }
 
 #[tauri::command]
@@ -968,7 +1329,7 @@ async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfoDto, String
         let primary = repo.unwrap_or_else(|| DEFAULT_REPO.to_string());
         let (repo_used, release) = match fetch_latest_release(&primary) {
             Ok(r) => (primary, r),
-            Err(ureq::Error::Status(404, _)) if primary != FALLBACK_REPO => {
+            Err(e) if matches!(*e, ureq::Error::Status(404, _)) && primary != FALLBACK_REPO => {
                 let r = fetch_latest_release(FALLBACK_REPO)
                     .map_err(|e| format!("Không kiểm tra được bản cập nhật: {e}"))?;
                 (FALLBACK_REPO.to_string(), r)
@@ -1088,9 +1449,33 @@ async fn apply_update(
     }
 }
 
+/// Records a fatal startup error in `%LOCALAPPDATA%\Invora\startup.log` and, on Windows,
+/// shows a message box (the release build has no console under `windows_subsystem = "windows"`).
+fn report_startup_error(msg: &str) {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Invora");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("startup.log"), format!("{msg}\n"));
+    eprintln!("[ERROR] {msg}");
+
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let text = wide(&format!("Không khởi động được Invora Print Studio.\n\n{msg}\n\nNhật ký: {}", dir.join("startup.log").display()));
+        let caption = wide("Invora Print Studio");
+        // MB_OK | MB_ICONERROR
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(AppState::default()))
         .invoke_handler(tauri::generate_handler![
@@ -1101,7 +1486,9 @@ pub fn run() {
             install_preset_cmd,
             split_model_cmd,
             suggest_cuts_cmd,
+            stroke_to_cut_cmd,
             split_multi_cmd,
+            split_by_color_cmd,
             export_split_cmd,
             compute_cost_cmd,
             run_slicer_cmd,
@@ -1110,6 +1497,9 @@ pub fn run() {
             check_for_updates,
             apply_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Invora Print Studio");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        report_startup_error(&format!("error while running Invora Print Studio: {e}"));
+        std::process::exit(1);
+    }
 }

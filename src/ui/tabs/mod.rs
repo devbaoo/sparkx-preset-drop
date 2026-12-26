@@ -21,6 +21,13 @@ pub enum WorkflowTab {
     Install,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitUiMode {
+    Auto,
+    ManualZ,
+    FreePlane,
+}
+
 /// What a tab asks the app shell to do; tabs only mutate `StudioState` fields directly.
 pub enum TabAction {
     None,
@@ -54,7 +61,10 @@ pub struct StudioState {
     pub json_filter: String,
     pub env: CrealityEnv,
     pub parts: Vec<PartMesh>,
-    pub split_mode_auto: bool,
+    pub split_mode: SplitUiMode,
+    pub split_free_origin: [f32; 3],
+    pub split_free_tilt: [f32; 2],
+    pub split_free_flip: bool,
     pub split_z_mm: f32,
     pub split_joint: JointKind,
     pub split_radial_clear: f32,
@@ -92,7 +102,10 @@ impl Default for StudioState {
             json_filter: String::new(),
             env: CrealityEnv::default(),
             parts: Vec::new(),
-            split_mode_auto: true,
+            split_mode: SplitUiMode::Auto,
+            split_free_origin: [0.0; 3],
+            split_free_tilt: [0.0; 2],
+            split_free_flip: false,
             split_z_mm: 0.0,
             split_joint: JointKind::TaperedPeg,
             split_radial_clear: 0.20,

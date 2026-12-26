@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, AlertTriangle, Download, HardDriveDownload } from "lucide-react";
 import type {
   CatalogItemDto,
@@ -65,6 +65,39 @@ export const PresetTab: React.FC<PresetTabProps> = ({
   const t = COPY[lang].preset;
   const eff = bundle?.effective;
 
+  // Local draft so typing doesn't fire a generatePreset IPC per keystroke.
+  const externalName = req.preset_name ?? eff?.preset_name ?? "";
+  const [nameDraft, setNameDraft] = useState(externalName);
+  const nameTimer = useRef<number | null>(null);
+  const latest = useRef({ externalName, onUpdateReq });
+  latest.current = { externalName, onUpdateReq };
+
+  useEffect(() => {
+    setNameDraft(externalName);
+  }, [externalName]);
+
+  const flushName = (value: string) => {
+    if (nameTimer.current != null) {
+      window.clearTimeout(nameTimer.current);
+      nameTimer.current = null;
+    }
+    if (value !== latest.current.externalName) latest.current.onUpdateReq({ preset_name: value || null });
+  };
+  useEffect(
+    () => () => {
+      if (nameTimer.current != null) window.clearTimeout(nameTimer.current);
+    },
+    [],
+  );
+
+  const issues = bundle
+    ? [
+        ...bundle.validation.errors.map((m) => ({ tone: "err" as const, m })),
+        ...bundle.validation.warnings.map((m) => ({ tone: "warn" as const, m })),
+        ...bundle.warnings.map((m) => ({ tone: "warn" as const, m })),
+      ]
+    : [];
+
   return (
     <div className="space-y-5">
       {/* Preset name input */}
@@ -74,8 +107,14 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         </label>
         <input
           type="text"
-          value={req.preset_name ?? eff?.preset_name ?? ""}
-          onChange={(e) => onUpdateReq({ preset_name: e.target.value || null })}
+          value={nameDraft}
+          onChange={(e) => {
+            const v = e.target.value;
+            setNameDraft(v);
+            if (nameTimer.current != null) window.clearTimeout(nameTimer.current);
+            nameTimer.current = window.setTimeout(() => flushName(v), 250);
+          }}
+          onBlur={() => flushName(nameDraft)}
           placeholder="0.12mm Model @SPARKX i7"
           className="w-full px-3 py-2 rounded-lg border text-[13px] font-medium"
           style={{
@@ -171,7 +210,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         <SegmentedControl<SupportInterfaceMaterial>
           compact
           options={[
-            { value: "Same", label: lang === "vi" ? "Cùng nhựa" : "Same mat" },
+            { value: "Same", label: t.sameMat },
             { value: "PetgForPla", label: "PETG / PLA" },
             { value: "PlaForPetg", label: "PLA / PETG" },
           ]}
@@ -232,7 +271,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
             </div>
             <div className="flex justify-between">
               <span style={{ color: "var(--studio-ink-muted)" }}>{t.seam}</span>
-              <span className="font-mono-num font-medium">{eff.enable_scarf ? "On" : "Off"}</span>
+              <span className="font-mono-num font-medium">{eff.enable_scarf ? t.on : t.off}</span>
             </div>
             <div className="flex justify-between">
               <span style={{ color: "var(--studio-ink-muted)" }}>{t.brim}</span>
@@ -241,6 +280,30 @@ export const PresetTab: React.FC<PresetTabProps> = ({
               </span>
             </div>
           </div>
+
+          {issues.length > 0 && (
+            <ul
+              className="space-y-1 pt-2 border-t text-[11.5px] leading-snug"
+              style={{ borderColor: "var(--studio-border)" }}
+              aria-label={t.warningsTitle}
+            >
+              {issues.map((it, i) => (
+                <li
+                  key={i}
+                  className="flex items-start gap-1.5 break-words"
+                  style={{ color: it.tone === "err" ? "var(--studio-err)" : "var(--studio-warn)" }}
+                >
+                  <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span className="min-w-0">
+                    <strong className="font-semibold">
+                      {it.tone === "err" ? t.errorPrefix : t.warnPrefix}:
+                    </strong>{" "}
+                    {it.m}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

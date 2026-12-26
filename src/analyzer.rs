@@ -326,6 +326,8 @@ struct BuildItem {
 struct ObjectSkeleton {
     name: Option<String>,
     components: Vec<ComponentRef>,
+    pid: Option<String>,
+    pindex: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -339,10 +341,16 @@ struct ParsedMesh {
     step: usize,
     has_paint_color: bool,
     paint_colors: HashSet<String>,
+    /// Per-triangle raw slot (0 = inherit); empty when no triangle is painted. Full loads only.
+    tri_colors: Vec<u16>,
+    /// Per-triangle `(pid, p1)` (`u32::MAX` pid = none); empty when unused. Full loads only.
+    tri_pidp: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
 struct ModelFileData {
+    /// Material group id -> `#RRGGBB` list (`basematerials` / `m:colorgroup`).
+    groups: HashMap<String, Vec<String>>,
     unit_scale: f64,
     uses_production_ext: bool,
     objects: HashMap<String, ObjectSkeleton>,
@@ -379,6 +387,59 @@ struct BodyInstance {
     flip_winding: bool,
     has_paint_color: bool,
     paint_colors: HashSet<String>,
+    tri_colors: Vec<u16>,
+    default_color: u16,
+}
+
+/// Decode a slicer `paint_color` / `mmu_segmentation` hex string into a filament slot
+/// (area-dominant for subdivided triangles). Malformed input yields `base_slot`.
+pub fn decode_paint_color_slot(hex: &str, base_slot: u16) -> u16 {
+    let mut nibbles: Vec<u8> = Vec::with_capacity(hex.len());
+    for c in hex.trim().chars().rev() {
+        match c.to_digit(16) {
+            Some(d) => nibbles.push(d as u8),
+            None => return base_slot,
+        }
+    }
+    if nibbles.is_empty() {
+        return base_slot;
+    }
+    fn walk(nib: &[u8], idx: &mut usize, base: u16, depth: u32, w: f64, out: &mut Vec<(u16, f64)>) {
+        let Some(&n) = nib.get(*idx) else {
+            out.push((base, w));
+            return;
+        };
+        *idx += 1;
+        let sides = (n & 3) as usize;
+        if sides == 0 || depth >= 16 {
+            let mut state = (n >> 2) as u16;
+            if state == 3 {
+                if let Some(&nx) = nib.get(*idx) {
+                    *idx += 1;
+                    state = 3 + nx as u16;
+                }
+            }
+            out.push((if state == 0 { base } else { state }, w));
+            return;
+        }
+        let k = sides + 1;
+        for _ in 0..k {
+            walk(nib, idx, base, depth + 1, w / k as f64, out);
+        }
+    }
+    let mut shares = Vec::new();
+    walk(&nibbles, &mut 0, base_slot, 0, 1.0, &mut shares);
+    let mut total: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
+    for (s, w) in shares {
+        *total.entry(s).or_insert(0.0) += w;
+    }
+    let max = total.values().cloned().fold(0.0, f64::max);
+    total
+        .iter()
+        .filter(|(s, w)| **w >= max - 1e-9 && **s != base_slot)
+        .map(|(s, _)| *s)
+        .next()
+        .unwrap_or(base_slot)
 }
 
 #[inline]
@@ -517,7 +578,15 @@ fn parse_vertices_fast(v_block: &[u8]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (vx, vy, vz)
 }
 
-type TriScan = (Vec<(usize, usize, usize)>, usize, usize, bool, HashSet<String>);
+type TriScan = (
+    Vec<(usize, usize, usize)>,
+    usize,
+    usize,
+    bool,
+    HashSet<String>,
+    Vec<u16>,
+    Vec<(u32, u32)>,
+);
 
 /// Fast single-pass triangle parser with uniform strided sampling for ultra-dense meshes.
 fn parse_triangles_fast(
@@ -552,13 +621,14 @@ fn parse_triangles_fast(
     }
 
     if exact_tris == 0 {
-        return (Vec::new(), 0, 1, false, HashSet::new());
+        return (Vec::new(), 0, 1, false, HashSet::new(), Vec::new(), Vec::new());
     }
+    let full = target_sample.is_none();
 
     let has_paint = find_subslice(t_block, b"paint_color=").is_some();
     let mut paint_colors: HashSet<String> = HashSet::new();
     if has_paint {
-        let scan_end = t_block.len().min(4_000_000);
+        let scan_end = if full { t_block.len() } else { t_block.len().min(4_000_000) };
         let slice = &t_block[..scan_end];
         let mut p = 0;
         while let Some(rel) = find_subslice(&slice[p..], b"paint_color=\"") {
@@ -583,6 +653,10 @@ fn parse_triangles_fast(
 
     let mut tris = Vec::with_capacity((exact_tris / step) + 16);
     let mut seen: usize = 0;
+    let mut colors: Vec<u16> = Vec::new();
+    let mut pidp: Vec<(u32, u32)> = Vec::new();
+    let (mut any_color, mut any_pidp) = (false, false);
+    let mut paint_cache: HashMap<Vec<u8>, u16> = HashMap::new();
     let mut pos = 0;
     while pos < len {
         while pos < len && t_block[pos] != b'<' {
@@ -629,11 +703,40 @@ fn parse_triangles_fast(
                 parse_usize_bytes(b3),
             ) {
                 tris.push((v1, v2, v3));
+                if full {
+                    let paint = extract_attr_bytes(tag, b"paint_color")
+                        .or_else(|| extract_attr_bytes(tag, b"mmu_segmentation"))
+                        .filter(|b| !b.is_empty());
+                    let slot = paint.map_or(0, |b| {
+                        *paint_cache.entry(b.to_vec()).or_insert_with(|| {
+                            decode_paint_color_slot(std::str::from_utf8(b).unwrap_or(""), 0)
+                        })
+                    });
+                    any_color |= slot != 0;
+                    colors.push(slot);
+                    let pp = match (
+                        extract_attr_bytes(tag, b"pid").and_then(parse_usize_bytes),
+                        extract_attr_bytes(tag, b"p1").and_then(parse_usize_bytes),
+                    ) {
+                        (Some(p), Some(i)) => {
+                            any_pidp = true;
+                            (p as u32, i as u32)
+                        }
+                        _ => (u32::MAX, 0),
+                    };
+                    pidp.push(pp);
+                }
             }
         }
     }
+    if !any_color {
+        colors.clear();
+    }
+    if !any_pidp {
+        pidp.clear();
+    }
 
-    (tris, exact_tris, step, has_paint, paint_colors)
+    (tris, exact_tris, step, has_paint, paint_colors, colors, pidp)
 }
 
 /// Parse a `.model` XML file: extracts meshes with our fast byte parser AND structural skeleton with `quick-xml`.
@@ -698,7 +801,7 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                 (cur_obj_id.take(), cur_v_range.take(), cur_t_range.take())
             {
                 let (vx, vy, vz) = parse_vertices_fast(&raw[vs..ve]);
-                let (tris, exact_tris, step, has_paint_color, paint_colors) =
+                let (tris, exact_tris, step, has_paint_color, paint_colors, tri_colors, tri_pidp) =
                     parse_triangles_fast(&raw[ts..te], target_sample);
                 meshes.insert(
                     oid,
@@ -712,6 +815,8 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                         step,
                         has_paint_color,
                         paint_colors,
+                        tri_colors,
+                        tri_pidp,
                     },
                 );
             } else {
@@ -778,6 +883,8 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
     let mut build_items: Vec<BuildItem> = Vec::new();
 
     let mut active_obj_id: Option<String> = None;
+    let mut active_group: Option<String> = None;
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     let mut in_build = false;
     let mut buf = Vec::new();
 
@@ -801,6 +908,8 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                 } else if local == b"object" {
                     let mut id = None;
                     let mut name = None;
+                    let mut opid = None;
+                    let mut opindex = 0usize;
                     for attr in e.attributes().flatten() {
                         let ak = local_name_bytes(attr.key.as_ref());
                         if let Ok(val) = attr.unescape_value() {
@@ -808,6 +917,10 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                                 id = Some(val.into_owned());
                             } else if ak == b"name" {
                                 name = Some(val.into_owned());
+                            } else if ak == b"pid" {
+                                opid = Some(val.into_owned());
+                            } else if ak == b"pindex" {
+                                opindex = val.trim().parse().unwrap_or(0);
                             }
                         }
                     }
@@ -820,9 +933,32 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                             ObjectSkeleton {
                                 name,
                                 components: Vec::new(),
+                                pid: opid,
+                                pindex: opindex,
                             },
                         );
                         active_obj_id = Some(oid);
+                    }
+                } else if local == b"basematerials" || local == b"colorgroup" {
+                    active_group = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| local_name_bytes(a.key.as_ref()) == b"id")
+                        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()));
+                    if let Some(g) = &active_group {
+                        groups.entry(g.clone()).or_default();
+                    }
+                } else if (local == b"base" || local == b"color") && active_group.is_some() {
+                    let key: &[u8] = if local == b"base" { b"displaycolor" } else { b"color" };
+                    let hex = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| local_name_bytes(a.key.as_ref()) == key)
+                        .and_then(|a| a.unescape_value().ok().map(|v| v.trim().to_ascii_uppercase()))
+                        .unwrap_or_default();
+                    let hex: String = hex.chars().take(7).collect();
+                    if let Some(list) = active_group.as_ref().and_then(|g| groups.get_mut(g)) {
+                        list.push(hex);
                     }
                 } else if local == b"component" {
                     if let Some(ref cur_oid) = active_obj_id {
@@ -889,6 +1025,8 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
                 let local = local_name_bytes(qn.as_ref());
                 if local == b"object" {
                     active_obj_id = None;
+                } else if local == b"basematerials" || local == b"colorgroup" {
+                    active_group = None;
                 } else if local == b"build" {
                     in_build = false;
                 }
@@ -901,6 +1039,7 @@ fn parse_model_file(raw: &[u8], target_sample: Option<usize>) -> Result<ModelFil
     }
 
     Ok(ModelFileData {
+        groups,
         unit_scale,
         uses_production_ext,
         objects,
@@ -1081,6 +1220,17 @@ struct Loaded3mf {
     schema_format: String,
     instances: Vec<BodyInstance>,
     has_model_settings: bool,
+    /// `#RRGGBB` per slot (index = slot - 1); "" when unknown. Only filled for full loads.
+    palette: Vec<String>,
+}
+
+/// Slot (1-based) of `hex` in `palette`, appending it when new.
+fn palette_slot(palette: &mut Vec<String>, hex: &str) -> u16 {
+    if let Some(p) = palette.iter().position(|h| h.eq_ignore_ascii_case(hex)) {
+        return p as u16 + 1;
+    }
+    palette.push(hex.to_ascii_uppercase());
+    palette.len().min(u16::MAX as usize) as u16
 }
 
 fn load_3mf_instances(
@@ -1123,6 +1273,33 @@ fn load_3mf_instances(
     };
 
     let (obj_meta, part_names) = parse_model_settings(&mut archive, &zip_lookup);
+
+    let mut palette: Vec<String> = Vec::new();
+    if target_sample_per_model.is_none() {
+        if let Some(actual) = zip_lookup.get("metadata/project_settings.config") {
+            if let Ok(mut entry) = archive.by_name(actual) {
+                let mut raw = Vec::new();
+                if entry.read_to_end(&mut raw).is_ok() {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if let Some(arr) = v.get("filament_colour").and_then(|a| a.as_array()) {
+                            palette = arr
+                                .iter()
+                                .map(|c| {
+                                    c.as_str()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .chars()
+                                        .take(7)
+                                        .collect::<String>()
+                                        .to_ascii_uppercase()
+                                })
+                                .collect();
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut model_cache: HashMap<String, ModelFileData> = HashMap::new();
     let load_model = |member: &str,
@@ -1171,6 +1348,7 @@ fn load_3mf_instances(
         target_sample: Option<usize>,
         uses_production_ext: &mut bool,
         instances: &mut Vec<BodyInstance>,
+        palette: &mut Vec<String>,
     ) -> Result<(), String> {
         if depth > 16 {
             return Ok(());
@@ -1203,12 +1381,18 @@ fn load_3mf_instances(
             }
         }
 
-        let (components, obj_name, m_unit) = {
+        let (components, obj_name, m_unit, obj_hex) = {
             let mf = &model_cache[&actual];
             let Some(skel) = mf.objects.get(oid) else {
                 return Ok(());
             };
-            (skel.components.clone(), skel.name.clone(), mf.unit_scale)
+            let hex = skel
+                .pid
+                .as_ref()
+                .and_then(|p| mf.groups.get(p))
+                .and_then(|g| g.get(skel.pindex))
+                .cloned();
+            (skel.components.clone(), skel.name.clone(), mf.unit_scale, hex)
         };
 
         if !components.is_empty() {
@@ -1234,6 +1418,7 @@ fn load_3mf_instances(
                     target_sample,
                     uses_production_ext,
                     instances,
+                    palette,
                 )?;
             }
             return Ok(());
@@ -1265,6 +1450,35 @@ fn load_3mf_instances(
             .and_then(|p| p.extruder.clone())
             .or_else(|| om.and_then(|m| m.extruder.clone()));
 
+        let default_color = match extruder.as_deref().and_then(|e| e.trim().parse::<u16>().ok()) {
+            Some(e) if e > 0 => e,
+            _ => obj_hex
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map_or(1, |h| palette_slot(palette, h)),
+        };
+        let tri_colors: Vec<u16> = if !parsed.tri_colors.is_empty() || !parsed.tri_pidp.is_empty() {
+            let groups = &model_cache[&actual].groups;
+            (0..parsed.tris.len())
+                .map(|i| {
+                    let s = parsed.tri_colors.get(i).copied().unwrap_or(0);
+                    if s != 0 {
+                        return s;
+                    }
+                    match parsed.tri_pidp.get(i) {
+                        Some(&(p, ix)) if p != u32::MAX => groups
+                            .get(&p.to_string())
+                            .and_then(|g| g.get(ix as usize))
+                            .filter(|h| !h.is_empty())
+                            .map_or(default_color, |h| palette_slot(palette, h)),
+                        _ => default_color,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         instances.push(BodyInstance {
             build_object_id: build_obj_id.to_string(),
             object_id: oid.to_string(),
@@ -1279,6 +1493,8 @@ fn load_3mf_instances(
             flip_winding: det < 0.0,
             has_paint_color: parsed.has_paint_color,
             paint_colors: parsed.paint_colors.clone(),
+            tri_colors,
+            default_color,
         });
         Ok(())
     }
@@ -1313,6 +1529,7 @@ fn load_3mf_instances(
                 target_sample_per_model,
                 &mut uses_production_ext,
                 &mut instances,
+                &mut palette,
             )?;
         }
     } else {
@@ -1332,11 +1549,13 @@ fn load_3mf_instances(
                 target_sample_per_model,
                 &mut uses_production_ext,
                 &mut instances,
+                &mut palette,
             )?;
         }
     }
 
     Ok(Loaded3mf {
+        palette,
         schema_format: if uses_production_ext {
             "production_extension".to_string()
         } else {
@@ -2433,6 +2652,73 @@ pub fn read_3mf_meshes(path: &Path) -> Result<Vec<Raw3mfBody>, String> {
         .collect())
 }
 
+/// A fully-read 3MF body plus colour assignment (`tri_colors` empty = whole body uses `default_color_id`).
+pub struct RawColored3mfBody {
+    pub name: String,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub default_color_id: u16,
+    pub tri_colors: Vec<u16>,
+}
+
+pub struct RawColored3mfModel {
+    pub palette: Vec<(u16, String)>,
+    pub bodies: Vec<RawColored3mfBody>,
+}
+
+const FALLBACK_PALETTE: [&str; 12] = [
+    "#D8D3C6", "#52779B", "#5F856E", "#B86F52", "#C7A35A", "#846A8C", "#E07A5F", "#3D405B", "#2A9D8F", "#F2CC8F", "#9C6644", "#6D597A",
+];
+
+/// Like [`read_3mf_meshes`] (identical geometry) but also resolves per-triangle filament colours.
+pub fn read_3mf_colored_meshes(path: &Path) -> Result<RawColored3mfModel, String> {
+    let loaded = load_3mf_instances(path, None)?;
+    let max_slot = loaded
+        .instances
+        .iter()
+        .flat_map(|i| std::iter::once(i.default_color).chain(i.tri_colors.iter().copied()))
+        .max()
+        .unwrap_or(1)
+        .max(loaded.palette.len() as u16)
+        .max(1);
+    let palette = (1..=max_slot)
+        .map(|id| {
+            let hex = loaded
+                .palette
+                .get(id as usize - 1)
+                .filter(|h| h.len() == 7 && h.starts_with('#'))
+                .cloned()
+                .unwrap_or_else(|| FALLBACK_PALETTE[(id as usize - 1) % FALLBACK_PALETTE.len()].to_string());
+            (id, hex)
+        })
+        .collect();
+    let bodies = loaded
+        .instances
+        .into_iter()
+        .map(|inst| RawColored3mfBody {
+            vertices: (0..inst.vx.len())
+                .map(|i| [inst.vx[i] as f32, inst.vy[i] as f32, inst.vz[i] as f32])
+                .collect(),
+            triangles: inst
+                .tris
+                .iter()
+                .map(|&(a, b, c)| {
+                    let (a, b, c) = (a as u32, b as u32, c as u32);
+                    if inst.flip_winding {
+                        [a, c, b]
+                    } else {
+                        [a, b, c]
+                    }
+                })
+                .collect(),
+            name: inst.name,
+            default_color_id: inst.default_color,
+            tri_colors: inst.tri_colors,
+        })
+        .collect();
+    Ok(RawColored3mfModel { palette, bodies })
+}
+
 /// Analyze a `.3mf` file and return complete geometry, overhang, thin-feature, color, archetype, and slicing metrics.
 pub fn analyze_3mf(
     path: &Path,
@@ -2984,4 +3270,27 @@ pub fn analyze_3mf(
         recommendations,
         parse_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::decode_paint_color_slot as d;
+
+    #[test]
+    fn decode_paint_color_codes_and_subdivided() {
+        assert_eq!(d("4", 9), 1);
+        assert_eq!(d("8", 9), 2);
+        assert_eq!(d("0C", 9), 3);
+        assert_eq!(d("1C", 9), 4);
+        assert_eq!(d("2C", 9), 5);
+        assert_eq!(d("C", 9), 3);
+        assert_eq!(d("0", 7), 7);
+        assert_eq!(d("", 7), 7);
+        assert_eq!(d("zz", 7), 7);
+        // split into 2 children read back-to-front: "84" -> nibbles [4,8]: 4 is state 1, but sides=0 -> leaf 1
+        // split(sides=1): nibbles [1, 8(=2), 4(=1)] area tie -> lowest non-base slot (1)
+        assert_eq!(d("481", 9), 1);
+        // 3 children: [2, 8, 8, 4] -> slot 2 has 2/3 area
+        assert_eq!(d("4882", 9), 2);
+    }
 }

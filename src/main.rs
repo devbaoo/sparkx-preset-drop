@@ -36,6 +36,29 @@ fn detach_console_if_owned() {
 #[cfg(not(windows))]
 fn detach_console_if_owned() {}
 
+/// Logs a fatal GUI startup error to `%LOCALAPPDATA%\Invora\startup.log` and shows a message box on Windows.
+fn report_gui_error(msg: &str) {
+    let dir = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("Invora");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("startup.log"), format!("{msg}\n"));
+    eprintln!("[ERROR] {msg}");
+
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let text = wide(&format!("Không khởi động được Invora Print Studio.\n\n{msg}\n\nNhật ký: {}", dir.join("startup.log").display()));
+        let caption = wide("Invora Print Studio");
+        // MB_OK | MB_ICONERROR
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
+    }
+}
+
 fn print_help() {
     let ver = env!("CARGO_PKG_VERSION");
     println!(
@@ -1088,7 +1111,7 @@ fn main() -> ExitCode {
             detach_console_if_owned();
             let icon = build_window_icon();
             if let Err(e) = ui::run_gui(initial_file, icon, [1160.0, 780.0], [940.0, 640.0]) {
-                eprintln!("[ERROR] {e}");
+                report_gui_error(&e.to_string());
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS

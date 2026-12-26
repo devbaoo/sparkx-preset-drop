@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, Cpu, Save, Zap } from "lucide-react";
 import type {
   CatalogItemDto,
@@ -31,13 +31,13 @@ interface CostTabProps {
   onSavePrices: (prices: Record<string, number>) => void;
 }
 
-const EVN_TIERS: { id: string; tariff: EvnTariff; label: string; rate: string }[] = [
-  { id: "Tier1", tariff: "Tier1", label: "Bậc 1", rate: "1.901" },
-  { id: "Tier2", tariff: "Tier2", label: "Bậc 2", rate: "2.289" },
-  { id: "Tier3", tariff: "Tier3", label: "Bậc 3", rate: "2.894" },
-  { id: "Tier4", tariff: "Tier4", label: "Bậc 4", rate: "3.456" },
-  { id: "Tier5", tariff: "Tier5", label: "Bậc 5", rate: "3.844" },
-  { id: "Commercial", tariff: "Commercial", label: "Kinh doanh", rate: "3.117" },
+const EVN_TIERS: { id: string; tariff: EvnTariff; n: number | null; rate: string }[] = [
+  { id: "Tier1", tariff: "Tier1", n: 1, rate: "1.901" },
+  { id: "Tier2", tariff: "Tier2", n: 2, rate: "2.289" },
+  { id: "Tier3", tariff: "Tier3", n: 3, rate: "2.894" },
+  { id: "Tier4", tariff: "Tier4", n: 4, rate: "3.456" },
+  { id: "Tier5", tariff: "Tier5", n: 5, rate: "3.844" },
+  { id: "Commercial", tariff: "Commercial", n: null, rate: "3.117" },
 ];
 
 export const CostTab: React.FC<CostTabProps> = ({
@@ -59,6 +59,9 @@ export const CostTab: React.FC<CostTabProps> = ({
   const [draftPrices, setDraftPrices] = useState<Record<string, number>>(() =>
     Object.fromEntries(catalog.map((c) => [c.id, c.current_vnd_per_kg])),
   );
+  useEffect(() => {
+    setDraftPrices(Object.fromEntries(catalog.map((c) => [c.id, c.current_vnd_per_kg])));
+  }, [catalog]);
 
   const filRatio = cost.total_vnd > 0 ? Math.round((cost.filament_vnd / cost.total_vnd) * 100) : 85;
   const activeTierId = typeof power.tariff === "string" ? power.tariff : "Custom";
@@ -87,14 +90,12 @@ export const CostTab: React.FC<CostTabProps> = ({
           </div>
           <StatusBadge tone={cost.source === "Slicer" || cost.source === "SlicerMetadata3mf" ? "ok" : "accent"}>
             {cost.source === "Slicer"
-              ? "Slicer CLI"
+              ? t.sourceSlicer
               : cost.source === "SlicerMetadata3mf"
-                ? "3MF Sliced"
+                ? t.source3mf
                 : cost.source === "Calibrated"
-                  ? "Calibrated"
-                  : lang === "vi"
-                    ? "Ước tính"
-                    : "Estimate"}
+                  ? t.sourceCalibrated
+                  : t.sourceEstimate}
           </StatusBadge>
         </div>
 
@@ -104,7 +105,7 @@ export const CostTab: React.FC<CostTabProps> = ({
             <div style={{ width: `${filRatio}%`, background: "var(--studio-accent)" }} />
             <div style={{ width: `${100 - filRatio}%`, background: "#52779b" }} />
           </div>
-          <div className="flex items-center justify-between text-[11.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11.5px]">
             <span className="flex items-center gap-1.5" style={{ color: "var(--studio-ink-secondary)" }}>
               <span className="w-2 h-2 rounded-full" style={{ background: "var(--studio-accent)" }} />
               {t.filament}: <strong className="font-mono-num text-[var(--studio-ink)]">{formatVnd(cost.filament_vnd)}</strong>
@@ -145,7 +146,7 @@ export const CostTab: React.FC<CostTabProps> = ({
       {/* Batch quantity */}
       <SliderRow
         label={t.batch}
-        valueLabel={`${req.batch_qty}× (${formatVnd(cost.per_unit_vnd)} / sp)`}
+        valueLabel={`${req.batch_qty}× (${formatVnd(cost.per_unit_vnd)} ${t.perUnitSuffix})`}
         min={1}
         max={20}
         step={1}
@@ -173,7 +174,7 @@ export const CostTab: React.FC<CostTabProps> = ({
 
       {/* EVN Electricity settings */}
       <div className="space-y-3.5 pt-1 border-t" style={{ borderColor: "var(--studio-border)" }}>
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
           <span className="text-xs font-semibold flex items-center gap-1.5" style={{ color: "var(--studio-ink)" }}>
             <Zap className="w-3.5 h-3.5" style={{ color: "var(--studio-accent)" }} />
             {t.powerTitle}
@@ -202,19 +203,20 @@ export const CostTab: React.FC<CostTabProps> = ({
                 key={tier.id}
                 type="button"
                 onClick={() => onUpdatePower({ tariff: tier.tariff })}
-                className="studio-btn px-2 py-1.5 rounded-lg border text-left"
+                aria-pressed={active}
+                className="studio-btn min-w-0 px-2 py-1.5 rounded-lg border text-left"
                 style={{
                   background: active ? "var(--studio-accent-soft)" : "var(--studio-surface)",
                   borderColor: active ? "var(--studio-accent)" : "var(--studio-border)",
                 }}
               >
                 <div
-                  className="text-[11.5px] font-semibold truncate"
+                  className="text-[11.5px] font-semibold leading-tight"
                   style={{ color: active ? "var(--studio-accent-ink)" : "var(--studio-ink)" }}
                 >
-                  {tier.label}
+                  {tier.n == null ? t.commercial : t.tier(tier.n)}
                 </div>
-                <div className="font-mono-num text-[10.5px]" style={{ color: "var(--studio-ink-muted)" }}>
+                <div className="font-mono-num text-[10.5px] leading-tight break-words" style={{ color: "var(--studio-ink-muted)" }}>
                   {tier.rate} ₫/kWh
                 </div>
               </button>
@@ -229,9 +231,9 @@ export const CostTab: React.FC<CostTabProps> = ({
           <SegmentedControl<string>
             compact
             options={[
-              { value: "8", label: "8% VAT" },
-              { value: "10", label: "10% VAT" },
-              { value: "0", label: "0%" },
+              { value: "8", label: t.vat8 },
+              { value: "10", label: t.vat10 },
+              { value: "0", label: t.vat0 },
             ]}
             value={String(Math.round(power.vat_pct))}
             onChange={(v) => onUpdatePower({ vat_pct: Number(v) })}

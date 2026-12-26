@@ -38,7 +38,7 @@ export const InstallTab: React.FC<InstallTabProps> = ({
           borderColor: update?.has_update ? "rgba(245, 158, 11, 0.55)" : "var(--studio-border)",
         }}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-[13px]">
             <Download className="w-4 h-4" style={{ color: "var(--studio-accent)" }} />
             <span>{t.updateTitle}</span>
@@ -52,11 +52,11 @@ export const InstallTab: React.FC<InstallTabProps> = ({
 
         {update && (
           <div className="space-y-1.5 text-xs" style={{ color: "var(--studio-ink-secondary)" }}>
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-3">
               <span style={{ color: "var(--studio-ink-muted)" }}>{t.current}</span>
               <span className="font-mono-num">v{update.current_version}</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-3">
               <span style={{ color: "var(--studio-ink-muted)" }}>{t.latest}</span>
               <span className="font-mono-num">v{update.latest_version}</span>
             </div>
@@ -102,7 +102,7 @@ export const InstallTab: React.FC<InstallTabProps> = ({
         className="p-4 rounded-xl border space-y-3"
         style={{ background: "var(--studio-well)", borderColor: "var(--studio-border)" }}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-[13px]">
             <Wrench className="w-4 h-4" style={{ color: "var(--studio-accent)" }} />
             <span>{t.crealityTitle}</span>
@@ -118,11 +118,11 @@ export const InstallTab: React.FC<InstallTabProps> = ({
         </div>
 
         <div className="space-y-1.5 text-xs" style={{ color: "var(--studio-ink-secondary)" }}>
-          <div className="flex justify-between">
+          <div className="flex justify-between gap-3">
             <span style={{ color: "var(--studio-ink-muted)" }}>{t.presetVer}</span>
             <span className="font-mono-num">{env.creality.preset_version}</span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex justify-between gap-3">
             <span style={{ color: "var(--studio-ink-muted)" }}>{t.userDirs}</span>
             <span className="font-mono-num">{env.creality.user_dirs.length}</span>
           </div>
@@ -145,7 +145,7 @@ export const InstallTab: React.FC<InstallTabProps> = ({
         className="p-4 rounded-xl border space-y-2"
         style={{ borderColor: "var(--studio-border)" }}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-[13px]">
             <Box className="w-4 h-4" style={{ color: "var(--studio-ink-secondary)" }} />
             <span>{t.solidcraftTitle}</span>
@@ -166,13 +166,13 @@ export const InstallTab: React.FC<InstallTabProps> = ({
         className="p-4 rounded-xl border space-y-2"
         style={{ borderColor: "var(--studio-border)" }}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-[13px]">
             <Cpu className="w-4 h-4" style={{ color: "var(--studio-ink-secondary)" }} />
             <span>{t.slicerTitle}</span>
           </div>
           <StatusBadge tone={env.slicer_name ? "ok" : "neutral"}>
-            {env.slicer_name ?? "Geometric fallback"}
+            {env.slicer_name ?? t.geometricFallback}
           </StatusBadge>
         </div>
         {env.slicer_path && (

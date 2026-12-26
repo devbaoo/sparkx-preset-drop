@@ -2,7 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Grid3x3, Layers, Maximize2, RotateCcw, SplitSquareVertical } from "lucide-react";
-import type { CutSpecDto, JointSiteDto, Lang, PreviewPartDto, ThemeMode } from "../lib/types";
+import type {
+  CutSpecDto,
+  JointSiteDto,
+  Lang,
+  PreviewPartDto,
+  ThemeMode,
+  ViewportTool,
+} from "../lib/types";
 import { COPY } from "../lib/i18n";
 
 interface Viewport3DProps {
@@ -19,11 +26,20 @@ interface Viewport3DProps {
   lang: Lang;
   cutSpecs?: CutSpecDto[];
   selectedCutId?: number | null;
-  pickMode?: boolean;
+  tool?: ViewportTool;
   onPickCutPoint?: (
     cadPoint: [number, number, number],
     cadNormal: [number, number, number],
   ) => void;
+  onBrushStroke?: (
+    points: [number, number, number][],
+    normals: [number, number, number][],
+    viewDir: [number, number, number],
+    closedContour?: boolean,
+  ) => void;
+  onSelectCut?: (id: number) => void;
+  onUpdateCut?: (id: number, patch: Partial<CutSpecDto>) => void;
+  onBrushTooShort?: () => void;
   loading?: boolean;
   children?: React.ReactNode; // empty state overlay
 }
@@ -31,6 +47,62 @@ interface Viewport3DProps {
 const PLATE_MM = 260;
 const PART_COLORS_LIGHT = [0xd8d3c6, 0x52779b, 0x5f856e, 0xb86f52, 0xc7a35a, 0x846a8c];
 const PART_COLORS_DARK = [0xc8c3b8, 0x678cb0, 0x709980, 0xc97f62, 0xd4b068, 0x997da1];
+
+function disposeGroup(g: THREE.Group) {
+  while (g.children.length > 0) {
+    const c = g.children[0];
+    g.remove(c);
+    if (c instanceof THREE.Mesh) {
+      c.geometry.dispose();
+      (c.material as THREE.Material).dispose();
+    }
+  }
+}
+
+type GizmoRole = "move-surface" | "move-normal" | "tilt";
+
+interface GizmoDrag {
+  cutId: number;
+  role: GizmoRole;
+  pointerId: number;
+  planeNormal: THREE.Vector3;
+  originThree: THREE.Vector3;
+  startOriginCad: [number, number, number];
+  startNormalCad: [number, number, number];
+  startNormalThree: THREE.Vector3;
+  gripDir: THREE.Vector3;
+  radius: number;
+  zBase: number;
+}
+
+interface DraftSeg {
+  three: THREE.Vector3[];
+  cad: [number, number, number][];
+  nrm: [number, number, number][];
+}
+
+type BrushMode = "draw" | "erase";
+const ERASE_RADIUS = 4.5;
+
+const cloneSegs = (segs: DraftSeg[]): DraftSeg[] =>
+  segs.map((s) => ({ three: [...s.three], cad: [...s.cad], nrm: [...s.nrm] }));
+
+function buildStrokeTube(
+  pts: THREE.Vector3[],
+  color: number,
+  opacity: number,
+  closed = false,
+): THREE.Mesh | null {
+  if (pts.length < 2) return null;
+  const curve = new THREE.CatmullRomCurve3(pts, closed);
+  const geo = new THREE.TubeGeometry(curve, Math.min(pts.length * 3, 600), 0.9, 6, closed);
+  const mesh = new THREE.Mesh(
+    geo,
+    new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity }),
+  );
+  mesh.renderOrder = 999;
+  return mesh;
+}
 
 export const Viewport3D: React.FC<Viewport3DProps> = ({
   parts,
@@ -46,15 +118,23 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   lang,
   cutSpecs = [],
   selectedCutId = null,
-  pickMode = false,
+  tool = "orbit",
   onPickCutPoint,
+  onBrushStroke,
+  onSelectCut,
+  onUpdateCut,
+  onBrushTooShort,
   loading,
   children,
 }) => {
+  const activeParts = showSplit && splitParts && splitParts.length > 0 ? splitParts : parts;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [wireframe, setWireframe] = useState(false);
   const [showPlate, setShowPlate] = useState(true);
 
+  const [glError, setGlError] = useState<string | null>(null);
+
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
@@ -64,20 +144,151 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const jointGroupRef = useRef<THREE.Group | null>(null);
   const discGroupRef = useRef<THREE.Group | null>(null);
   const partMeshesRef = useRef<{ mesh: THREE.Mesh; dir: [number, number, number] }[]>([]);
-  const pickRef = useRef({ pickMode, showSplit, onPickCutPoint });
-  pickRef.current = { pickMode, showSplit, onPickCutPoint };
+  const strokeGroupRef = useRef<THREE.Group | null>(null);
+  const liveStrokeRef = useRef<THREE.Group | null>(null);
+  const brushCursorRef = useRef<THREE.Group | null>(null);
+  const orbitModRef = useRef(false);
+  const drawingRef = useRef(false);
+  const draftStrokesRef = useRef<DraftSeg[]>([]);
+  const undoStackRef = useRef<DraftSeg[][]>([]);
+  const [brushMode, setBrushMode] = useState<BrushMode>("draw");
+  const [draftInfo, setDraftInfo] = useState({ pts: 0, strokes: 0, undo: 0 });
+  const orbitDragRef = useRef(false);
+  const pickRef = useRef({ tool, showSplit, brushMode, onPickCutPoint, onBrushStroke, onBrushTooShort });
+  pickRef.current = { tool, showSplit, brushMode, onPickCutPoint, onBrushStroke, onBrushTooShort };
+
+  // Rebuild the glowing draft tubes + dashed closing preview and sync counters
+  const refreshDraft = () => {
+    const segs = draftStrokesRef.current;
+    const lg = liveStrokeRef.current;
+    if (lg) {
+      disposeGroup(lg);
+      for (const s of segs) {
+        const tube = buildStrokeTube(s.three, 0xf59e0b, 0.95);
+        if (tube) lg.add(tube);
+      }
+      const all = segs.flatMap((s) => s.three);
+      if (all.length >= 6) {
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints([all[all.length - 1], all[0]]),
+          new THREE.LineDashedMaterial({
+            color: 0xfbbf24,
+            dashSize: 2,
+            gapSize: 1.5,
+            depthTest: false,
+            transparent: true,
+            opacity: 0.7,
+          }),
+        );
+        line.computeLineDistances();
+        line.renderOrder = 998;
+        lg.add(line);
+      }
+    }
+    setDraftInfo({
+      pts: segs.reduce((n, s) => n + s.cad.length, 0),
+      strokes: segs.length,
+      undo: undoStackRef.current.length,
+    });
+  };
+
+  const clearDraft = () => {
+    draftStrokesRef.current = [];
+    undoStackRef.current = [];
+    refreshDraft();
+  };
+
+  const undoDraft = () => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    draftStrokesRef.current = prev;
+    refreshDraft();
+  };
+
+  const confirmDraft = () => {
+    const segs = draftStrokesRef.current.filter((s) => s.cad.length > 0);
+    const cadPts = segs.flatMap((s) => s.cad);
+    const cadNrms = segs.flatMap((s) => s.nrm);
+    if (cadPts.length < 4) {
+      onBrushTooShort?.();
+      return;
+    }
+    const v = new THREE.Vector3();
+    cameraRef.current?.getWorldDirection(v);
+    const a = cadPts[cadPts.length - 1];
+    const b = cadPts[0];
+    const gap = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    if (gap > 0.5) {
+      const na = cadNrms[cadNrms.length - 1];
+      const nb = cadNrms[0];
+      const steps = Math.max(1, Math.round(gap / 3));
+      for (let i = 1; i <= steps; i++) {
+        const f = i / steps;
+        cadPts.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
+        const m = new THREE.Vector3(
+          na[0] + (nb[0] - na[0]) * f,
+          na[1] + (nb[1] - na[1]) * f,
+          na[2] + (nb[2] - na[2]) * f,
+        ).normalize();
+        cadNrms.push([m.x, m.y, m.z]);
+      }
+    }
+    clearDraft();
+    onBrushStroke?.(cadPts, cadNrms, [v.x, -v.z, v.y], true);
+  };
+  const draftActionsRef = useRef({ refreshDraft, clearDraft });
+  draftActionsRef.current = { refreshDraft, clearDraft };
+  const gizmoRef = useRef({ tool, showSplit, partCount: activeParts.length, cutSpecs, onSelectCut, onUpdateCut });
+  gizmoRef.current = { tool, showSplit, partCount: activeParts.length, cutSpecs, onSelectCut, onUpdateCut };
+  const suppressPickRef = useRef(false);
+  const activeGizmoDragRef = useRef<GizmoDrag | null>(null);
+  const [hoveredGizmo, setHoveredGizmo] = useState<GizmoRole | null>(null);
+  const [activeDragState, setActiveDragState] = useState<{ cutId: number; role: GizmoRole } | null>(null);
+  const [dragHud, setDragHud] = useState<{ zMm: number; tiltDeg: number } | null>(null);
   const frameTargetRef = useRef<{ center: THREE.Vector3; radius: number }>({
     center: new THREE.Vector3(0, 40, 0),
     radius: 120,
   });
 
   const t = COPY[lang].viewport;
-  const activeParts = showSplit && splitParts && splitParts.length > 0 ? splitParts : parts;
 
   // Initialize Three.js scene once
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+
+    // Create the renderer first so a WebGL failure leaves every scene ref null (dependent effects bail out).
+    let renderer: THREE.WebGLRenderer;
+    try {
+      const probe = document.createElement("canvas");
+      if (!(probe.getContext("webgl2") || probe.getContext("webgl"))) {
+        throw new Error("WebGL unavailable");
+      }
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: "high-performance",
+      });
+    } catch (err) {
+      setGlError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    rendererRef.current = renderer;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(el.clientWidth, el.clientHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    el.appendChild(renderer.domElement);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setGlError("WebGL context lost");
+    };
+    const onContextRestored = () => setGlError(null);
+    renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+    renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
 
     const scene = new THREE.Scene();
     sceneRef.current = scene;
@@ -90,19 +301,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     );
     camera.position.set(175, 145, 210);
     cameraRef.current = camera;
-
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: "high-performance",
-    });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(el.clientWidth, el.clientHeight);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    el.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -183,6 +381,26 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(discGroup);
     discGroupRef.current = discGroup;
 
+    const strokeGroup = new THREE.Group();
+    scene.add(strokeGroup);
+    strokeGroupRef.current = strokeGroup;
+    const liveStroke = new THREE.Group();
+    scene.add(liveStroke);
+    liveStrokeRef.current = liveStroke;
+
+    // 3D surface pen cursor (brush mode): dot + normal-aligned ring
+    const brushCursor = new THREE.Group();
+    const cursorMat = (color: number) =>
+      new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, side: THREE.DoubleSide });
+    const penDot = new THREE.Mesh(new THREE.SphereGeometry(1.1, 16, 16), cursorMat(0xf97316));
+    const penRing = new THREE.Mesh(new THREE.RingGeometry(2.0, 2.4, 40), cursorMat(0xffffff));
+    penDot.renderOrder = 1002;
+    penRing.renderOrder = 1002;
+    brushCursor.add(penDot, penRing);
+    brushCursor.visible = false;
+    scene.add(brushCursor);
+    brushCursorRef.current = brushCursor;
+
     // Cut plane preview mesh
     const cutGeo = new THREE.PlaneGeometry(170, 170);
     const cutMat = new THREE.MeshBasicMaterial({
@@ -207,7 +425,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const animate = () => {
       rafId = requestAnimationFrame(animate);
       controls.update();
-      renderer.render(scene, camera);
+      if (rendererRef.current) renderer.render(scene, camera);
     };
     animate();
 
@@ -225,7 +443,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       cancelAnimationFrame(rafId);
       ro.disconnect();
       controls.dispose();
+      renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
+      renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
       renderer.dispose();
+      rendererRef.current = null;
       if (renderer.domElement.parentNode === el) {
         el.removeChild(renderer.domElement);
       }
@@ -319,14 +540,39 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(converted, 3));
-      geo.computeVertexNormals();
+      if (part.normals && part.normals.length === converted.length) {
+        const nrm = new Float32Array(part.normals.length);
+        // CAD normal (nx, ny, nz) -> Three.js (nx, nz, -ny)
+        for (let i = 0; i < nrm.length; i += 3) {
+          nrm[i] = part.normals[i];
+          nrm[i + 1] = part.normals[i + 2];
+          nrm[i + 2] = -part.normals[i + 1];
+        }
+        geo.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
+      } else {
+        geo.computeVertexNormals();
+      }
 
-      const mat = new THREE.MeshStandardMaterial({
-        color: palette[part.part_index % palette.length],
-        roughness: 0.5,
-        metalness: 0.07,
-        wireframe,
-      });
+      let mat: THREE.MeshStandardMaterial;
+      if (part.vertex_colors && part.vertex_colors.length === converted.length) {
+        geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(part.vertex_colors), 3));
+        mat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          vertexColors: true,
+          roughness: 0.5,
+          metalness: 0.07,
+          wireframe,
+        });
+      } else {
+        mat = new THREE.MeshStandardMaterial({
+          color: part.color_hex
+            ? new THREE.Color(part.color_hex)
+            : palette[part.part_index % palette.length],
+          roughness: 0.5,
+          metalness: 0.07,
+          wireframe,
+        });
+      }
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -384,23 +630,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       const c = jGroup.children[0] as THREE.Mesh;
       jGroup.remove(c);
       c.geometry?.dispose();
+      (c.material as THREE.Material | undefined)?.dispose();
     }
 
-    if (!showSplit || joints.length === 0) return;
-    const { cx = 0, cy = 0, zBase = 0 } = mGroup.userData;
-    const sphereGeo = new THREE.SphereGeometry(2.6, 18, 18);
-    const sphereMat = new THREE.MeshStandardMaterial({
-      color: 0xea9a2e,
-      emissive: 0xc86d14,
-      emissiveIntensity: 0.45,
-      roughness: 0.3,
-    });
-
-    for (const j of joints) {
-      const dot = new THREE.Mesh(sphereGeo, sphereMat);
-      dot.position.set(j.center[0] - cx, j.center[2] - zBase + explodeMm * 0.5, -(j.center[1] - cy));
-      jGroup.add(dot);
-    }
+    // Joint markers are intentionally not rendered: floating orange spheres in the split view
+    // were mistaken for stray cut markers.
   }, [joints, showSplit, explodeMm, activeParts]);
 
   // Update translucent cut plane preview
@@ -434,17 +668,68 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         }
       });
     }
-    if (showSplit || activeParts.length === 0) return;
-    const { cx = 0, cy = 0, zBase = 0, sizeX = 100, sizeY = 100 } = mGroup.userData;
+    if (tool === "brush" || showSplit || activeParts.length === 0) return;
+    const { cx = 0, cy = 0, zBase = 0, sizeX = 100, sizeY = 100, sizeZ = 100 } = mGroup.userData;
+    const addGizmos = (g: THREE.Group, cut: CutSpecDto) => {
+      const hot = (role: GizmoRole) =>
+        hoveredGizmo === role || activeDragState?.role === role;
+      const mk = (geo: THREE.BufferGeometry, color: number, role: GizmoRole) => {
+        const m = new THREE.Mesh(
+          geo,
+          new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.95 }),
+        );
+        m.renderOrder = 1000;
+        m.userData = { gizmoRole: role, cutId: cut.id };
+        return m;
+      };
+      g.add(mk(new THREE.SphereGeometry(3.4, 16, 16), hot("move-surface") ? 0xfbbf24 : 0xf8fafc, "move-surface"));
+      const normalCol = hot("move-normal") ? 0xfbbf24 : 0xf59e0b;
+      const shaft = mk(new THREE.CylinderGeometry(1.2, 1.2, 18, 10), normalCol, "move-normal");
+      shaft.rotation.x = Math.PI / 2;
+      shaft.position.z = 19;
+      const tip = mk(new THREE.ConeGeometry(3.4, 8, 14), normalCol, "move-normal");
+      tip.rotation.x = Math.PI / 2;
+      tip.position.z = 30;
+      g.add(shaft, tip);
+      const tiltCol = hot("tilt") ? 0xfbbf24 : 0x38bdf8;
+      const gr = Math.min(cut.radius_mm ?? 36, 44);
+      g.add(mk(new THREE.TorusGeometry(gr, 0.95, 8, 64), tiltCol, "tilt"));
+      const grip = mk(new THREE.SphereGeometry(3, 12, 12), tiltCol, "tilt");
+      grip.position.set(gr, 0, 0);
+      g.add(grip);
+    };
     for (const cut of cutSpecs) {
       if (!cut.enabled) continue;
       const selected = cut.id === selectedCutId;
       const color = selected ? 0xd97706 : 0x9a6b32;
-      const r = cut.radius_mm ?? Math.max(sizeX, sizeY) * 0.62;
       const n = new THREE.Vector3(cut.normal[0], cut.normal[2], -cut.normal[1]).normalize();
       const g = new THREE.Group();
       g.position.set(cut.origin[0] - cx, cut.origin[2] - zBase, -(cut.origin[1] - cy));
       g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      if (cut.radius_mm == null) {
+        const span = Math.max(Math.hypot(sizeX, sizeY, sizeZ) * 1.15, 80);
+        const geo = new THREE.PlaneGeometry(span, span);
+        const plane = new THREE.Mesh(
+          geo,
+          new THREE.MeshBasicMaterial({
+            color,
+            transparent: true,
+            opacity: selected ? 0.26 : 0.1,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          }),
+        );
+        const border = new THREE.LineSegments(
+          new THREE.EdgesGeometry(geo),
+          new THREE.LineBasicMaterial({ color, transparent: true, opacity: selected ? 0.95 : 0.55 }),
+        );
+        g.add(plane, border);
+        g.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 28, color, 6, 4));
+        if (selected) addGizmos(g, cut);
+        dg.add(g);
+        continue;
+      }
+      const r = cut.radius_mm;
       const disc = new THREE.Mesh(
         new THREE.CircleGeometry(r, 48),
         new THREE.MeshBasicMaterial({
@@ -465,54 +750,562 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           depthWrite: false,
         }),
       );
+      disc.userData = { selectCutId: cut.id };
+      ring.userData = { selectCutId: cut.id };
       g.add(disc, ring);
       // arrow along local +Z (= cut normal)
       g.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), Math.min(r * 0.5, 22) + 6, color, 5, 3));
+      if (selected) addGizmos(g, cut);
       dg.add(g);
     }
-  }, [cutSpecs, selectedCutId, showSplit, activeParts]);
+  }, [cutSpecs, selectedCutId, showSplit, activeParts, hoveredGizmo, activeDragState, tool]);
+
+  // Direct 3D gizmo drag + disc click-select (capture phase so it pre-empts orbit/pick/brush)
+  useEffect(() => {
+    const dom = rendererRef.current?.domElement;
+    if (!dom) return;
+    const raycaster = new THREE.Raycaster();
+    let selectDown: { x: number; y: number; id: number } | null = null;
+    let pending: { x: number; y: number } | null = null;
+    let raf = 0;
+
+    const setRay = (cx: number, cy: number) => {
+      const camera = cameraRef.current;
+      if (!camera) return false;
+      const rect = dom.getBoundingClientRect();
+      raycaster.setFromCamera(
+        new THREE.Vector2(((cx - rect.left) / rect.width) * 2 - 1, -((cy - rect.top) / rect.height) * 2 + 1),
+        camera,
+      );
+      return true;
+    };
+    const enabled = () => {
+      const { tool: tl, showSplit: ss, partCount } = gizmoRef.current;
+      return tl !== "brush" && !ss && partCount > 0;
+    };
+    // First gizmo handle hit, else nearest selectable disc not occluded by the model
+    const pickAt = (cx: number, cy: number) => {
+      const dg = discGroupRef.current;
+      if (!dg || !setRay(cx, cy)) return null;
+      dg.updateMatrixWorld(true);
+      const hits = raycaster.intersectObjects(dg.children, true);
+      const gz = hits.find((h) => h.object.userData.gizmoRole);
+      if (gz) return { gizmo: gz.object.userData as { gizmoRole: GizmoRole; cutId: number }, hitPoint: gz.point.clone() };
+      const sel = hits.find((h) => h.object.userData.selectCutId != null);
+      if (!sel) return null;
+      const mg = modelGroupRef.current;
+      const mh = mg ? raycaster.intersectObjects(mg.children, false)[0] : undefined;
+      if (mh && mh.distance < sel.distance) return null;
+      return { selectCutId: sel.object.userData.selectCutId as number };
+    };
+
+    const finish = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      pending = null;
+      const d = activeGizmoDragRef.current;
+      if (!d) return;
+      activeGizmoDragRef.current = null;
+      setDragHud(null);
+      setActiveDragState(null);
+      if (controlsRef.current) controlsRef.current.enabled = true;
+      dom.style.cursor = "";
+      try {
+        if (dom.hasPointerCapture(d.pointerId)) dom.releasePointerCapture(d.pointerId);
+      } catch {
+        /* already released */
+      }
+    };
+
+    const onCaptureDown = (e: PointerEvent) => {
+      selectDown = null;
+      if (e.button !== 0 || !enabled()) return;
+      const hit = pickAt(e.clientX, e.clientY);
+      if (!hit) return;
+      if (hit.selectCutId != null) {
+        selectDown = { x: e.clientX, y: e.clientY, id: hit.selectCutId };
+        return;
+      }
+      const { gizmoRole: role, cutId } = hit.gizmo!;
+      const cut = gizmoRef.current.cutSpecs.find((c) => c.id === cutId);
+      const mg = modelGroupRef.current;
+      const camera = cameraRef.current;
+      if (!cut || !mg || !camera) return;
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      const { cx = 0, cy = 0, zBase = 0 } = mg.userData;
+      const originThree = new THREE.Vector3(cut.origin[0] - cx, cut.origin[2] - zBase, -(cut.origin[1] - cy));
+      const startNormalThree = new THREE.Vector3(cut.normal[0], cut.normal[2], -cut.normal[1]).normalize();
+      const planeNormal = new THREE.Vector3();
+      camera.getWorldDirection(planeNormal);
+      // grip = exact grabbed point on the ring, so the first move has zero jump
+      const gripDir = hit.hitPoint!.clone().sub(originThree);
+      if (role !== "tilt" || gripDir.lengthSq() < 1e-6) {
+        gripDir.set(1, 0, 0).applyQuaternion(
+          new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), startNormalThree),
+        );
+      }
+      gripDir.normalize();
+      if (controlsRef.current) controlsRef.current.enabled = false;
+      try {
+        dom.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer already gone */
+      }
+      activeGizmoDragRef.current = {
+        cutId,
+        role,
+        pointerId: e.pointerId,
+        planeNormal,
+        originThree,
+        startOriginCad: [...cut.origin] as [number, number, number],
+        startNormalCad: [...cut.normal] as [number, number, number],
+        startNormalThree,
+        gripDir,
+        radius: Math.min(cut.radius_mm ?? 36, 44),
+        zBase,
+      };
+      setActiveDragState({ cutId, role });
+      setHoveredGizmo(null);
+      dom.style.cursor = "grabbing";
+    };
+
+    const applyDrag = () => {
+      raf = 0;
+      const d = activeGizmoDragRef.current;
+      const p = pending;
+      const mg = modelGroupRef.current;
+      const camera = cameraRef.current;
+      pending = null;
+      if (!d || !p || !mg || !camera || !setRay(p.x, p.y)) return;
+      const { cx = 0, cy = 0, zBase = 0 } = mg.userData;
+      const toCad = (v: THREE.Vector3): [number, number, number] => [v.x + cx, -v.z + cy, v.y + zBase];
+      const { onUpdateCut: upd } = gizmoRef.current;
+      const ray = raycaster.ray;
+      let zMm = d.startOriginCad[2] - zBase;
+      let tiltN = d.startNormalThree;
+
+      if (d.role === "move-normal") {
+        const n = d.startNormalThree;
+        const w0 = d.originThree.clone().sub(ray.origin);
+        const b = n.dot(ray.direction);
+        const dd = n.dot(w0);
+        const ee = ray.direction.dot(w0);
+        const denom = 1 - b * b;
+        if (Math.abs(denom) < 1e-6) return;
+        const tt = THREE.MathUtils.clamp((b * ee - dd) / denom, -1500, 1500);
+        const o = d.originThree.clone().addScaledVector(n, tt);
+        const cad = toCad(o);
+        zMm = cad[2] - zBase;
+        upd?.(d.cutId, { origin: cad });
+      } else if (d.role === "move-surface") {
+        const mh = raycaster.intersectObjects(mg.children, false)[0];
+        let pt: THREE.Vector3 | null = mh ? mh.point.clone() : null;
+        if (!pt) {
+          pt = ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(d.planeNormal, d.originThree), new THREE.Vector3());
+        }
+        if (!pt) return;
+        const cad = toCad(pt);
+        zMm = cad[2] - zBase;
+        upd?.(d.cutId, { origin: cad });
+      } else {
+        const sphere = new THREE.Sphere(d.originThree, d.radius);
+        let pt = ray.intersectSphere(sphere, new THREE.Vector3());
+        if (!pt) {
+          pt = ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(d.planeNormal, d.originThree), new THREE.Vector3());
+        }
+        if (!pt) return;
+        const dir = pt.sub(d.originThree);
+        if (dir.lengthSq() < 1e-6) return;
+        dir.normalize();
+        // rotate the start normal by the grip's swing: continuous, no hemisphere flips
+        const q = new THREE.Quaternion().setFromUnitVectors(d.gripDir, dir);
+        tiltN = d.startNormalThree.clone().applyQuaternion(q).normalize();
+        upd?.(d.cutId, { normal: [tiltN.x, -tiltN.z, tiltN.y] });
+      }
+      setDragHud({
+        zMm,
+        tiltDeg: THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(tiltN.y, -1, 1))),
+      });
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (activeGizmoDragRef.current) {
+        pending = { x: e.clientX, y: e.clientY };
+        if (!raf) raf = requestAnimationFrame(applyDrag);
+        return;
+      }
+      if (e.buttons !== 0 || !enabled()) {
+        setHoveredGizmo((h) => (h ? null : h));
+        return;
+      }
+      const hit = pickAt(e.clientX, e.clientY);
+      const role = hit?.gizmo ? hit.gizmo.gizmoRole : null;
+      setHoveredGizmo((h) => (h === role ? h : role));
+      dom.style.cursor = role ? "grab" : "";
+    };
+
+    const onCaptureUp = (e: PointerEvent) => {
+      const sd = selectDown;
+      selectDown = null;
+      if (activeGizmoDragRef.current) {
+        finish();
+        return;
+      }
+      if (!sd || e.button !== 0 || !enabled()) return;
+      if (Math.hypot(e.clientX - sd.x, e.clientY - sd.y) >= 5) return;
+      suppressPickRef.current = true;
+      gizmoRef.current.onSelectCut?.(sd.id);
+    };
+
+    dom.addEventListener("pointerdown", onCaptureDown, { capture: true });
+    dom.addEventListener("pointermove", onMove);
+    dom.addEventListener("pointerup", onCaptureUp, { capture: true });
+    dom.addEventListener("pointercancel", finish);
+    dom.addEventListener("lostpointercapture", finish);
+    return () => {
+      finish();
+      dom.removeEventListener("pointerdown", onCaptureDown, { capture: true });
+      dom.removeEventListener("pointermove", onMove);
+      dom.removeEventListener("pointerup", onCaptureUp, { capture: true });
+      dom.removeEventListener("pointercancel", finish);
+      dom.removeEventListener("lostpointercapture", finish);
+    };
+  }, []);
 
   // Click-to-place: raycast on click (not on orbit drags)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     let down: { x: number; y: number } | null = null;
-    const onDown = (e: PointerEvent) => {
-      down = { x: e.clientX, y: e.clientY };
-    };
-    const onUp = (e: PointerEvent) => {
-      const d = down;
-      down = null;
-      const { pickMode: pm, showSplit: ss, onPickCutPoint: cb } = pickRef.current;
-      if (!d || !pm || ss || !cb || e.button !== 0) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 5) return;
+    let drawPointerId = -1;
+    let previewRaf = 0;
+    let hoverRaf = 0;
+    let hoverPos: { x: number; y: number } | null = null;
+    const canvasEl = () => el.querySelector("canvas");
+
+    const raycastAt = (clientX: number, clientY: number) => {
       const camera = cameraRef.current;
       const group = modelGroupRef.current;
       const canvas = el.querySelector("canvas");
-      if (!camera || !group || !canvas) return;
+      if (!camera || !group || !canvas) return null;
       const rect = canvas.getBoundingClientRect();
       const ndc = new THREE.Vector2(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1,
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1,
       );
       const rc = new THREE.Raycaster();
       rc.setFromCamera(ndc, camera);
       const hit = rc.intersectObjects(group.children, false)[0];
-      if (!hit) return;
+      if (!hit) return null;
       const { cx = 0, cy = 0, zBase = 0 } = group.userData;
-      const nrm = hit.face?.normal ?? new THREE.Vector3(0, 1, 0);
-      cb(
-        [hit.point.x + cx, -hit.point.z + cy, hit.point.y + zBase],
-        [nrm.x, -nrm.z, nrm.y],
-      );
+      const nm = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+      const wn = (hit.face?.normal ?? new THREE.Vector3(0, 1, 0)).clone().applyMatrix3(nm).normalize();
+      return {
+        hit,
+        wn,
+        cad: [hit.point.x + cx, -hit.point.z + cy, hit.point.y + zBase] as [number, number, number],
+        cadN: [wn.x, -wn.z, wn.y] as [number, number, number],
+      };
+    };
+
+    let activeSeg: DraftSeg | null = null;
+    let lastPx = { x: 0, y: 0 };
+    let eraseChanged = false;
+
+    const drawLive = () => {
+      previewRaf = 0;
+      draftActionsRef.current.refreshDraft();
+    };
+
+    const eraseAt = (r: NonNullable<ReturnType<typeof raycastAt>>) => {
+      const center = r.hit.point;
+      const out: DraftSeg[] = [];
+      let changed = false;
+      for (const s of draftStrokesRef.current) {
+        let cur: DraftSeg = { three: [], cad: [], nrm: [] };
+        const flush = () => {
+          if (cur.three.length >= 2) out.push(cur);
+          cur = { three: [], cad: [], nrm: [] };
+        };
+        for (let i = 0; i < s.three.length; i++) {
+          if (s.three[i].distanceTo(center) <= ERASE_RADIUS) {
+            changed = true;
+            flush();
+          } else {
+            cur.three.push(s.three[i]);
+            cur.cad.push(s.cad[i]);
+            cur.nrm.push(s.nrm[i]);
+          }
+        }
+        flush();
+      }
+      if (changed) {
+        draftStrokesRef.current = out;
+        eraseChanged = true;
+        if (!previewRaf) previewRaf = requestAnimationFrame(drawLive);
+      }
+    };
+
+    const releaseCapture = () => {
+      try {
+        if (drawPointerId >= 0 && el.hasPointerCapture(drawPointerId)) el.releasePointerCapture(drawPointerId);
+      } catch {
+        /* already released */
+      }
+    };
+
+    const brushActive = () => pickRef.current.tool === "brush" && !pickRef.current.showSplit;
+
+    const showCursor = (r: ReturnType<typeof raycastAt>) => {
+      const bc = brushCursorRef.current;
+      if (!bc) return;
+      if (!r || !brushActive() || orbitModRef.current) {
+        bc.visible = false;
+        return;
+      }
+      const erasing = pickRef.current.brushMode === "erase";
+      ((bc.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color.setHex(erasing ? 0xf87171 : 0xf97316);
+      bc.scale.setScalar(erasing ? ERASE_RADIUS / 2.2 : 1);
+      bc.position.copy(r.hit.point).addScaledVector(r.wn, 0.25);
+      bc.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), r.wn);
+      bc.visible = true;
+    };
+
+    const setOrbitMod = (on: boolean) => {
+      orbitModRef.current = on;
+      const controls = controlsRef.current;
+      if (controls) {
+        controls.mouseButtons = {
+          LEFT: (on ? THREE.MOUSE.ROTATE : brushActive() ? null : THREE.MOUSE.ROTATE) as THREE.MOUSE,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: brushActive() ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN,
+        };
+      }
+      const canvas = canvasEl();
+      if (canvas) canvas.style.cursor = on ? "grab" : "";
+      if (on && brushCursorRef.current) brushCursorRef.current.visible = false;
+    };
+
+    const isOrbitKey = (e: KeyboardEvent) => e.code === "Space" || e.key === "Alt";
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (pickRef.current.tool === "brush" && draftStrokesRef.current.length > 0) {
+          e.preventDefault();
+          releaseCapture();
+          drawingRef.current = false;
+          activeSeg = null;
+          draftActionsRef.current.clearDraft();
+        }
+        return;
+      }
+      if (!isOrbitKey(e) || e.repeat || !brushActive()) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+      e.preventDefault();
+      setOrbitMod(true);
+      if (drawingRef.current) {
+        drawingRef.current = false;
+        releaseCapture();
+        stageStroke();
+        orbitDragRef.current = true;
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isOrbitKey(e) && orbitModRef.current) {
+        e.preventDefault();
+        setOrbitMod(false);
+      }
+    };
+
+    const onBlur = () => {
+      if (orbitModRef.current) setOrbitMod(false);
+    };
+
+    const onDown = (e: PointerEvent) => {
+      down = { x: e.clientX, y: e.clientY };
+      const { tool: tl, showSplit: ss } = pickRef.current;
+      if (tl !== "brush" || ss) return;
+      if (orbitModRef.current || e.button !== 0) return;
+      drawingRef.current = true;
+      drawPointerId = e.pointerId;
+      lastPx = { x: e.clientX, y: e.clientY };
+      const r = raycastAt(e.clientX, e.clientY);
+      undoStackRef.current.push(cloneSegs(draftStrokesRef.current));
+      if (pickRef.current.brushMode === "erase") {
+        activeSeg = null;
+        eraseChanged = false;
+        if (r) eraseAt(r);
+      } else {
+        const s: DraftSeg = { three: [], cad: [], nrm: [] };
+        if (r) {
+          s.three.push(r.hit.point.clone().addScaledVector(r.wn, 0.35));
+          s.cad.push(r.cad);
+          s.nrm.push(r.cadN);
+        }
+        activeSeg = s;
+        draftStrokesRef.current = [...draftStrokesRef.current, s];
+      }
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer may already be released */
+      }
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (!brushActive()) return;
+      const erasing = pickRef.current.brushMode === "erase";
+      if (!drawingRef.current || orbitModRef.current || (!erasing && !activeSeg)) {
+        if (orbitModRef.current) return;
+        hoverPos = { x: e.clientX, y: e.clientY };
+        if (!hoverRaf) {
+          hoverRaf = requestAnimationFrame(() => {
+            hoverRaf = 0;
+            if (hoverPos && !drawingRef.current) showCursor(raycastAt(hoverPos.x, hoverPos.y));
+          });
+        }
+        return;
+      }
+      if (Math.hypot(e.clientX - lastPx.x, e.clientY - lastPx.y) < 3) return;
+      lastPx = { x: e.clientX, y: e.clientY };
+      const r = raycastAt(e.clientX, e.clientY);
+      showCursor(r);
+      if (!r) return;
+      if (erasing) {
+        eraseAt(r);
+        return;
+      }
+      activeSeg!.three.push(r.hit.point.clone().addScaledVector(r.wn, 0.35));
+      activeSeg!.cad.push(r.cad);
+      activeSeg!.nrm.push(r.cadN);
+      if (!previewRaf) previewRaf = requestAnimationFrame(drawLive);
+    };
+
+    const onLeave = () => {
+      hoverPos = null;
+      if (brushCursorRef.current) brushCursorRef.current.visible = false;
+    };
+
+    // Releasing the mouse only stages the stroke; the cut is created by the Confirm button
+    const stageStroke = () => {
+      const erasing = pickRef.current.brushMode === "erase";
+      if (erasing ? !eraseChanged : !activeSeg || activeSeg.three.length < 2) {
+        // nothing meaningful happened: drop the stub and its undo snapshot
+        if (!erasing && activeSeg) {
+          draftStrokesRef.current = draftStrokesRef.current.filter((s) => s !== activeSeg);
+        }
+        undoStackRef.current.pop();
+      }
+      activeSeg = null;
+      eraseChanged = false;
+      cancelAnimationFrame(previewRaf);
+      previewRaf = 0;
+      draftActionsRef.current.refreshDraft();
+    };
+
+    const onUp = (e: PointerEvent) => {
+      if (orbitDragRef.current) {
+        orbitDragRef.current = false;
+        down = null;
+        return;
+      }
+      if (brushActive()) {
+        down = null;
+        if (orbitModRef.current || !drawingRef.current) return;
+        drawingRef.current = false;
+        releaseCapture();
+        stageStroke();
+        return;
+      }
+      const d = down;
+      down = null;
+      if (suppressPickRef.current) {
+        suppressPickRef.current = false;
+        return;
+      }
+      const { tool: tl, showSplit: ss, onPickCutPoint: cb } = pickRef.current;
+      if (!d || tl !== "pick" || ss || !cb || e.button !== 0) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 5) return;
+      const r = raycastAt(e.clientX, e.clientY);
+      if (r) cb(r.cad, r.cadN);
     };
     el.addEventListener("pointerdown", onDown);
+    el.addEventListener("pointermove", onMove);
     el.addEventListener("pointerup", onUp);
+    const onCancel = () => {
+      // keep what was drawn so far as a staged stroke
+      if (drawingRef.current) stageStroke();
+      drawingRef.current = false;
+      orbitDragRef.current = false;
+      releaseCapture();
+    };
+    el.addEventListener("pointercancel", onCancel);
+    el.addEventListener("pointerleave", onLeave);
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("blur", onBlur);
     return () => {
+      cancelAnimationFrame(previewRaf);
+      cancelAnimationFrame(hoverRaf);
       el.removeEventListener("pointerdown", onDown);
+      el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onCancel);
+      el.removeEventListener("pointerleave", onLeave);
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("blur", onBlur);
     };
   }, []);
+
+  // Leaving brush mode (or entering split view) discards any draft and hides the pen cursor
+  useEffect(() => {
+    if (tool === "brush" && !showSplit) return;
+    drawingRef.current = false;
+    orbitDragRef.current = false;
+    draftActionsRef.current.clearDraft();
+    if (brushCursorRef.current) brushCursorRef.current.visible = false;
+  }, [tool, showSplit]);
+
+  // Brush mode frees LEFT for painting; right-drag keeps orbiting
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    if (tool === "brush" && !showSplit) {
+      controls.mouseButtons = {
+        LEFT: null as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    } else {
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+    }
+  }, [tool, showSplit]);
+
+  // Saved strokes of enabled cuts
+  useEffect(() => {
+    const sg = strokeGroupRef.current;
+    const mGroup = modelGroupRef.current;
+    if (!sg || !mGroup) return;
+    disposeGroup(sg);
+    if (showSplit || activeParts.length === 0) return;
+    const { cx = 0, cy = 0, zBase = 0 } = mGroup.userData;
+    for (const c of cutSpecs) {
+      if (!c.enabled || !c.stroke || c.stroke.length < 2) continue;
+      const sel = c.id === selectedCutId;
+      const pts = c.stroke.map((p) => new THREE.Vector3(p[0] - cx, p[2] - zBase, -(p[1] - cy)));
+      const tube = buildStrokeTube(pts, sel ? 0xf59e0b : 0x9a6b32, sel ? 0.95 : 0.55, !!c.closed_contour);
+      if (tube) sg.add(tube);
+    }
+  }, [cutSpecs, selectedCutId, showSplit, activeParts]);
 
   const handleResetCamera = () => {
     const camera = cameraRef.current;
@@ -529,13 +1322,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     <div
       className="relative flex-1 h-full overflow-hidden select-none"
       style={{ background: "var(--viewport-bg)" }}
-      onDoubleClick={handleResetCamera}
+      onDoubleClick={tool === "brush" ? undefined : handleResetCamera}
     >
-      <div ref={containerRef} className={`w-full h-full ${pickMode ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"}`}
+      <div ref={containerRef} className={`w-full h-full ${tool === "pick" || tool === "brush" ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"}`}
       />
 
-      {pickMode && !showSplit && (
-        <div className="pointer-events-none absolute inset-x-0 top-4 flex justify-center px-4">
+      {(tool === "pick" || tool === "brush") && !showSplit && !dragHud && (
+        <div className="pointer-events-none absolute inset-x-0 top-4 flex flex-col items-center gap-2 px-4">
           <div
             className="px-3.5 py-1.5 rounded-full text-xs font-medium shadow-md border text-center"
             style={{
@@ -544,9 +1337,75 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               color: "var(--studio-accent-ink)",
             }}
           >
-            {lang === "vi"
-              ? "Chạm trực tiếp vào cổ, vai, tay hoặc chân trên mô hình để đặt vùng cắt (ESC để thoát)"
-              : "Click directly on the neck, shoulder, arm, or leg to place a cut disc (ESC to exit)"}
+            {tool === "brush" ? t.brushHint : t.pickHint}
+          </div>
+          {tool === "brush" && (
+            <div
+              className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl border shadow-md text-xs"
+              style={{ background: "var(--studio-surface)", borderColor: "var(--studio-border, var(--studio-accent))", color: "var(--studio-ink)" }}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              {(["draw", "erase"] as BrushMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setBrushMode(m)}
+                  className="px-2.5 py-1 rounded-lg border font-medium"
+                  style={{
+                    background: brushMode === m ? "var(--studio-accent)" : "transparent",
+                    color: brushMode === m ? "#fff" : "inherit",
+                    borderColor: "var(--studio-accent)",
+                  }}
+                >
+                  {m === "draw" ? t.brushDraw : t.brushErase}
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={draftInfo.undo === 0}
+                onClick={undoDraft}
+                className="px-2.5 py-1 rounded-lg border disabled:opacity-40"
+                style={{ borderColor: "var(--studio-accent)" }}
+              >
+                {t.brushUndo}
+              </button>
+              <button
+                type="button"
+                disabled={draftInfo.strokes === 0}
+                onClick={clearDraft}
+                className="px-2.5 py-1 rounded-lg border disabled:opacity-40"
+                style={{ borderColor: "var(--studio-accent)" }}
+              >
+                {t.brushClear}
+              </button>
+              <span className="tabular-nums opacity-70 px-1">
+                {draftInfo.pts} {t.brushPoints}
+              </span>
+              <button
+                type="button"
+                disabled={draftInfo.pts < 4}
+                onClick={confirmDraft}
+                className="px-3 py-1 rounded-lg font-semibold disabled:opacity-40"
+                style={{ background: "var(--studio-accent)", color: "#fff" }}
+              >
+                {t.brushConfirm}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {dragHud && (
+        <div className="pointer-events-none absolute inset-x-0 top-4 flex justify-center px-4">
+          <div
+            className="px-3.5 py-1.5 rounded-full text-xs font-semibold shadow-md border tabular-nums"
+            style={{
+              background: "var(--studio-surface)",
+              borderColor: "var(--studio-accent)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            Z {dragHud.zMm.toFixed(1)} mm · {dragHud.tiltDeg.toFixed(1)}°
           </div>
         </div>
       )}
@@ -565,7 +1424,24 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             className="w-2 h-2 rounded-full animate-pulse"
             style={{ background: "var(--studio-accent)" }}
           />
-          {lang === "vi" ? "Đang nạp & phân tích hình học…" : "Loading & analyzing geometry…"}
+          {t.loading}
+        </div>
+      )}
+
+      {/* WebGL failure fallback */}
+      {glError && (
+        <div className="absolute inset-0 flex items-center justify-center p-6">
+          <div
+            className="w-full max-w-sm p-5 rounded-2xl border shadow-lg text-center space-y-2"
+            style={{ background: "var(--studio-surface)", borderColor: "var(--studio-border)" }}
+          >
+            <div className="text-sm font-semibold" style={{ color: "var(--studio-ink)" }}>
+              {t.glError}
+            </div>
+            <p className="text-[11px] break-words" style={{ color: "var(--studio-ink-muted)" }}>
+              {glError}
+            </p>
+          </div>
         </div>
       )}
 
@@ -573,10 +1449,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       {children}
 
       {/* Floating Bottom Viewport Toolbar (only when a model is loaded) */}
-      {activeParts.length > 0 && (
+      {activeParts.length > 0 && !glError && (
         <div className="pointer-events-none absolute inset-x-0 bottom-4 flex flex-col items-center gap-2 px-4">
           <div
-            className="pointer-events-auto flex flex-wrap items-center gap-1.5 px-2 py-1.5 rounded-full border shadow-md"
+            className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 px-2 py-1.5 max-w-full rounded-3xl border shadow-md"
             style={{
               background: "var(--studio-surface)",
               borderColor: "var(--studio-border)",
@@ -679,7 +1555,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           </div>
 
           <div
-            className="text-[11px] px-2.5 py-0.5 rounded-full"
+            className="hidden min-[1100px]:block text-[11px] px-2.5 py-0.5 rounded-full"
             style={{ color: "var(--studio-ink-muted)" }}
           >
             {t.hint}
